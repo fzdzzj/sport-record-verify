@@ -34,6 +34,54 @@ node scripts/leaderboard/rollback-path.mjs down
 
 本次两个角色使用同一镜像，已完成回退路径验证。不同版本的共享投影验收仍需两份合格且可追溯的镜像。
 
+## 角色固定镜像：共享投影双候选验收（正式入口）
+
+`rollback-path.mjs accept-plan|accept-run` 在正式共享投影拓扑上固定两件不同的不可变镜像：
+`leaderboard-current`（新候选）和 `leaderboard-rollback`（旧基线）。两者仍共享同一个
+`leaderboard_db`、Redis、RocketMQ consumer group，均开启投影并关闭进程内 L1。指针先指向
+rollback 建立切流前基线，再切到 current，最后只切回 rollback；其它五个业务服务由新候选的
+镜像清单以完整 `sha256:` 镜像 ID 固定，切流/回退不重启它们。
+
+```powershell
+$root = 'work/mailbox/verification/<run>'
+$env:LB_ROLL_PROJECT = 'sports-lbroll-localdual-<new>'
+$env:LB_ROLL_PORT_OFFSET = '6000'
+$env:LB_ROLL_ACCEPT_CURRENT_MANIFEST = "$root/build-new/image-manifest.json"
+$env:LB_ROLL_ACCEPT_ROLLBACK_MANIFEST = "$root/candidates/baseline-<sha>/image-manifest.json"
+$env:LB_ROLL_ACCEPT_APP_MANIFEST = "$root/build-new/image-manifest.json"
+
+# 严格 plan：不启动容器。核对 Git SHA、镜像 ID、镜像内 JAR SHA256、类树摘要、
+# 全部静态门禁（含可见性资格反转、跑团投影可见性门禁）与两件构建的真实差异；写 preflight.json / dual-image-manifest.json / audits/。
+$env:LB_ROLL_ACCEPT_PLAN_DIR = "$root/plan"
+node scripts/leaderboard/rollback-path.mjs accept-plan
+
+# 只有 plan 可运行且不是阻塞态才执行；证据写入独立目录。
+$env:LB_ROLL_EVIDENCE_DIR = "$root/run"
+node scripts/leaderboard/rollback-path.mjs accept-run
+node scripts/leaderboard/rollback-path.mjs accept-down   # 仅清理本项目容器/卷；证据保留
+```
+
+- 两个候选必须同时满足：各自静态门禁全过、`gitSha`/`imageId`/`jarSha256`/`classTreeDigest`
+  全部不同、五件应用服务镜像与候选清单中的 ID 和 revision label 一致、端口与项目命名空间空闲。
+  两件均为本地未发布构建时报告写 `local-dual-candidate`，不宣称已发布版本或生产验收。
+- 若只有一个合格构建，把两个角色清单都指向该合格清单并显式加 `--same-image`
+  （或 `LB_ROLL_ACCEPT_SAME_IMAGE=1`）运行 `accept-run`；报告写 `same-image-regression`、
+  `strictQualified=false` 与阻塞原因。它不能替代混版本等价回退结论。
+- `accept-run` 覆盖切流前/切流后/只回退指针后的个人榜、跑团榜、默认赛段榜及
+  `?version=1`/`?version=2` 读面；隐私撤榜与恢复、删除最佳后的次优递补；重复版本事件与
+  版本化迟到拒绝（按 `eventId` 在 current 容器日志确认处理，核对 ACTIVE 状态、距离、总榜
+  分数与原 `settled_at`）；旧格式 `REJECTED` 在两个投影实例都未订阅且无效果；每个阶段的
+  `http_server_requests_seconds_count` 路由增量；`Image`/`StartedAt` 范围断言。原始响应、
+  DB/Redis/账本快照、逐条断言与失败项保存在证据目录，最终以 `pipeline-result.json` 和
+  `failed-assertions.json` 为准。
+- 旧 `mixed-version-acceptance.mjs` 的 compat/proj 双轨仅保留为历史验证入口；它不能作为
+  正式赛段回退或共享投影混版本验收的替代。正式 `rollback-path.mjs plan/up/...` 同镜像回归
+  命令仍保留。
+- 2026-12-21 实测：N+1 本地候选通过全部静态门禁与同镜像回归；基线快照 `9e57769` 的两件
+  可见性门禁失败（旧二进制只按 status/里程判断资格，private 仍入榜），所以严格双候选 plan
+  退出 1、严格 run 被拒绝，仅运行了显式 `--same-image` 回归。不得把它表述为混版本通过。
+  完整证据与交接见 [本机双候选报告](../../work/mailbox/verification/leaderboard-rollback-local-dual-2026-12-21/report.md)。
+
 ## 旧兼容模式 → 独立库双轨/切流/冷启动演练（过渡参考）
 
 本脚本只用于个人榜和跑团榜的旧 `compat` → `proj` 迁移/回填/冷启动演练：同一批上游业务事件同时进入两条

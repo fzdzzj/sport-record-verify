@@ -20,14 +20,14 @@ public interface SportRecordMapper {
      * 主键单行只读查询：返回榜单视角快照（id/user_id/distance/status/version，
      * 列名下划线经 map-underscore-to-camel-case 映射到快照属性）。
      */
-    @Select("SELECT id, user_id, COALESCE(verified_distance_km, distance) AS distance, status, version "
+    @Select("SELECT id, user_id, COALESCE(verified_distance_km, distance) AS distance, status, visibility, version "
             + "FROM sport_record WHERE id = #{recordId}")
     SportRecordSnapshot selectById(@Param("recordId") Long recordId);
 
     @Select("""
             SELECT r.id FROM sport_record r
             LEFT JOIN leaderboard_contribution c ON c.record_id = r.id AND c.status = #{active}
-            WHERE r.id > #{afterId} AND r.status IN (#{passed}, #{appealPassed})
+            WHERE r.id > #{afterId} AND r.status IN (#{passed}, #{appealPassed}) AND r.visibility = 0
               AND COALESCE(r.verified_distance_km, r.distance) > 0 AND c.record_id IS NULL
             ORDER BY r.id LIMIT #{size}
             """)

@@ -51,6 +51,7 @@ public interface LeaderboardContributionMapper extends BaseMapper<LeaderboardCon
             SET c.status = #{toStatus}
             WHERE c.record_id = #{recordId} AND c.status = #{fromStatus}
               AND (r.status IS NULL OR r.status NOT IN (#{passed}, #{appealPassed})
+                   OR COALESCE(r.visibility, -1) <> 0
                    OR COALESCE(r.verified_distance_km, r.distance, 0) <= 0)
             """)
     int reverseIfIneligible(@Param("recordId") long recordId, @Param("fromStatus") int fromStatus,
@@ -119,6 +120,7 @@ public interface LeaderboardContributionMapper extends BaseMapper<LeaderboardCon
             UPDATE leaderboard_contribution lc JOIN sport_record sr ON sr.id = lc.record_id
             SET lc.status = #{rolledBack}
             WHERE lc.status = #{active} AND (sr.status IS NULL OR sr.status NOT IN (#{passed}, #{appealPassed})
+                OR COALESCE(sr.visibility, -1) <> 0
                 OR COALESCE(sr.verified_distance_km, sr.distance, 0) <= 0)
             """)
     int rollBackIneligibleSnapshots(@Param("active") int active, @Param("rolledBack") int rolledBack,

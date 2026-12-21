@@ -250,7 +250,8 @@ public class LeaderboardService {
             if (segmentEffortService != null && segmentEffortService.enabled()) {
                 segmentEffortService.enqueue(recordId, record == null ? eventVersion : record.getVersion());
             }
-            if (record != null && isPassed(record.getStatus()) && record.getDistance() != null
+            if (record != null && isPassed(record.getStatus()) && Integer.valueOf(0).equals(record.getVisibility())
+                    && record.getDistance() != null
                     && record.getDistance().signum() > 0) {
                 credit(recordId, record.getUserId(), record.getDistance());
             } else {

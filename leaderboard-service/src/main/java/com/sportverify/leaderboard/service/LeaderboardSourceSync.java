@@ -71,7 +71,7 @@ public class LeaderboardSourceSync {
             return;
         }
         mapper.saveRecord(source);
-        if (source.getClubId() == null) {
+        if (source.getClubId() == null || !Integer.valueOf(0).equals(source.getVisibility())) {
             mapper.deleteClub(recordId);
         } else {
             mapper.saveClub(source);

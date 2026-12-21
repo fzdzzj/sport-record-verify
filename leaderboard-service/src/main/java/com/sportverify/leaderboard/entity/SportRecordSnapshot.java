@@ -29,5 +29,7 @@ public class SportRecordSnapshot {
     /** 审核状态（RecordStatus.code） */
     private Integer status;
 
+    private Integer visibility;
+
     private int version;
 }

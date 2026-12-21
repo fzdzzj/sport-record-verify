@@ -92,6 +92,7 @@ try {
         $mapperText = if ($has['com/sportverify/leaderboard/mapper/SportRecordMapper.class']) { Get-EntryText ($zip.GetEntry('BOOT-INF/classes/com/sportverify/leaderboard/mapper/SportRecordMapper.class')) } else { '' }
         $consumerText = if ($has['com/sportverify/leaderboard/mq/LeaderboardEventConsumer.class']) { Get-EntryText ($zip.GetEntry('BOOT-INF/classes/com/sportverify/leaderboard/mq/LeaderboardEventConsumer.class')) } else { '' }
         $serviceText = if ($has['com/sportverify/leaderboard/service/LeaderboardService.class']) { Get-EntryText ($zip.GetEntry('BOOT-INF/classes/com/sportverify/leaderboard/service/LeaderboardService.class')) } else { '' }
+        $sourceSyncText = if ($has['com/sportverify/leaderboard/service/LeaderboardSourceSync.class']) { Get-EntryText ($zip.GetEntry('BOOT-INF/classes/com/sportverify/leaderboard/service/LeaderboardSourceSync.class')) } else { '' }
         $contributionMapperText = if ($has['com/sportverify/leaderboard/mapper/LeaderboardContributionMapper.class']) { Get-EntryText ($zip.GetEntry('BOOT-INF/classes/com/sportverify/leaderboard/mapper/LeaderboardContributionMapper.class')) } else { '' }
         $sourceMapperText = if ($has['com/sportverify/leaderboard/mapper/LeaderboardSourceMapper.class']) { Get-EntryText ($zip.GetEntry('BOOT-INF/classes/com/sportverify/leaderboard/mapper/LeaderboardSourceMapper.class')) } else { '' }
 
@@ -105,6 +106,8 @@ try {
             segmentEffort = ($has['com/sportverify/leaderboard/service/SegmentEffortService.class'] -and $has['com/sportverify/leaderboard/mapper/SegmentEffortMapper.class'] -and $allServiceText.Contains('leaderboard_segment_effort'))
             reconcileIneligibleContributions = $allServiceText.Contains('reconcileIneligibleContributions')
             eligibilityCheckedReversal = $contributionMapperText.Contains('reverseIfIneligible')
+            visibilityEligibleReversal = ($serviceText.Contains('getVisibility') -and $contributionMapperText.Contains('visibility'))
+            clubVisibilityEligibleProjection = ($sourceSyncText.Contains('getVisibility') -and $sourceSyncText.Contains('deleteClub'))
             segmentVersionedRead = ($serviceText.Contains('(Ljava/lang/Long;Ljava/lang/Integer;Ljava/lang/Long;)') -and $has['com/sportverify/leaderboard/service/SegmentEffortService.class'])
             consumerCallsUnconditionalRollback = $consumerText.Contains('rollbackOnRejected')
             clubNameRefresh = $serviceText.Contains('refreshClubNames')

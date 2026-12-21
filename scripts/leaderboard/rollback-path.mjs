@@ -24,7 +24,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { createHmac, randomBytes, randomInt, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import {
   copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 } from 'node:fs';
@@ -332,6 +332,7 @@ function prepareCompose(envMap, options = {}) {
     LEADERBOARD_SCHEDULER_ENABLED: 'true',
     LEADERBOARD_CACHE_L1_ENABLED: 'false'
   };
+  if (options.settleIntervalMs) commonLbEnv.LEADERBOARD_SETTLE_INTERVAL_MS = String(options.settleIntervalMs);
   delete config.services['leaderboard-service'];
   for (const track of TRACKS) {
     const entry = JSON.parse(JSON.stringify(leaderboardTemplate));
@@ -375,7 +376,6 @@ function prepareCompose(envMap, options = {}) {
       config.services[`leaderboard-${track}`].image = image.imageId;
     }
   }
-  if (options.keepRelease) config.services['rocketmq-broker'].environment.JAVA_OPT_EXT = '-XX:-UseContainerSupport -Xms256m -Xmx512m -XX:MaxDirectMemorySize=256m';
   writeJson(COMPOSE_FILE, config);
   return { config, lbUser, lbPassword };
 }
@@ -497,10 +497,21 @@ function callBaseOptions(token, body) {
   };
 }
 async function requestJson(url, opts) {
-  const response = await fetch(url, opts);
-  let body;
-  try { body = await response.json(); } catch { body = { code: -1, message: 'non-JSON' }; }
-  return { http: response.status, body };
+  const retryable = String(opts?.method ?? 'GET').toUpperCase() === 'GET';
+  let lastError;
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    try {
+      const response = await fetch(url, opts);
+      let body;
+      try { body = await response.json(); } catch { body = { code: -1, message: 'non-JSON' }; }
+      if (!retryable || response.status < 500 || attempt === 5) return { http: response.status, body };
+    } catch (error) {
+      lastError = error;
+      if (!retryable || attempt === 5) throw error;
+    }
+    await sleep(300 * attempt);
+  }
+  throw lastError ?? new Error('request failed');
 }
 async function callOk(route, { token, method = 'GET', body, base = `http://127.0.0.1:${PORTS.gateway}` } = {}) {
   const response = await requestJson(base + route, {
@@ -518,17 +529,28 @@ function governanceHeader(state) {
 }
 function directPort(track) { return track === 'current' ? PORTS.current : PORTS.rollback; }
 async function directGet(state, track, route) {
-  const response = await fetch(`http://127.0.0.1:${directPort(track)}${route}`, {
-    headers: {
-      'X-Gateway-Governance-Token': governanceHeader(state),
-      'X-User-Id': String(state.users?.viewer?.id ?? 1),
-      'X-Role': 'ADMIN'
-    },
-    signal: AbortSignal.timeout(30_000)
-  });
-  const result = await response.json();
-  assert.equal(result.code, 0, `GET ${route} on ${track}: code ${result.code} ${result.message}`);
-  return result.data;
+  let lastError;
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${directPort(track)}${route}`, {
+        headers: {
+          'X-Gateway-Governance-Token': governanceHeader(state),
+          'X-User-Id': String(state.users?.viewer?.id ?? 1),
+          'X-Role': 'ADMIN'
+        },
+        signal: AbortSignal.timeout(30_000)
+      });
+      const result = await response.json();
+      if (response.status >= 500 && attempt < 5) { await sleep(300 * attempt); continue; }
+      assert.equal(result.code, 0, `GET ${route} on ${track}: code ${result.code} ${result.message}`);
+      return result.data;
+    } catch (error) {
+      lastError = error;
+      if (attempt === 5) throw error;
+      await sleep(300 * attempt);
+    }
+  }
+  throw lastError ?? new Error(`GET ${route} on ${track} failed`);
 }
 async function ensureUser(state, key, nickname) {
   if (!state.users[key]) {
@@ -626,8 +648,8 @@ function ensureSegmentFixture(state) {
   state.segment = { id: SEGMENT_ID, wayId: WAY_ID, wayLengthMeters: polylineLength(WAY_COORDS), version };
   saveState(state);
 }
-async function submitSegmentRecord(state, user, elapsedSeconds) {
-  const startTs = Date.now() - (elapsedSeconds + 120) * 1000;
+async function submitSegmentRecord(state, user, elapsedSeconds, startAgeSeconds = elapsedSeconds + 120) {
+  const startTs = Date.now() - startAgeSeconds * 1000;
   const points = sampleForElapsed(WAY_COORDS, elapsedSeconds, startTs);
   const accepted = await callOk('/record/api/records', {
     token: user.token, method: 'POST',
@@ -866,6 +888,188 @@ async function assertGatewayRoutesTo(state, track) {
       && (before[other] === null || after[other] === before[other]);
   }, 60_000, 1000);
   return { before, after: { [track]: await httpRequestCount(state, track), [other]: await httpRequestCount(state, other) } };
+}
+
+// ---------- role-specific immutable images, static gates and strict plan ----------
+const REQUIRED_GATES = [
+  'verifiedDistanceCoalesce', 'versionEventStatusTag', 'versionEventVisibilityTag',
+  'versionEventClubTag', 'projectionSourceSync', 'projectionOrphanScan', 'segmentEffort',
+  'reconcileIneligibleContributions', 'eligibilityCheckedReversal', 'segmentVersionedRead',
+  'clubNameRefresh', 'visibilityEligibleReversal', 'clubVisibilityEligibleProjection'
+];
+const APP_SERVICES = ['gateway-service', 'user-service', 'record-service', 'verify-service', 'mapmatch-service'];
+
+function parseJsonFile(file) {
+  return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+}
+function fileSha256(file) {
+  return createHash('sha256').update(readFileSync(file)).digest('hex');
+}
+function assertCandidateEnv(name) {
+  const value = process.env[name];
+  assert.ok(value, `${name} is required for accept-plan/accept-run`);
+  return path.resolve(value);
+}
+function auditLeaderboardImage(role, imageId, dir) {
+  const auditDir = path.join(dir, 'audits');
+  mkdirSync(auditDir, { recursive: true });
+  const outFile = path.join(auditDir, `${role}.json`);
+  const script = path.join(ROOT, 'scripts', 'leaderboard', 'audit-release-image.ps1');
+  const shell = process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
+  const result = spawnSync(shell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script,
+    '-Image', imageId, '-OutFile', outFile], {
+    cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024
+  });
+  writeFileSync(path.join(auditDir, `${role}.stdout.log`),
+    `exit=${result.status}\n--- stdout ---\n${result.stdout ?? ''}\n--- stderr ---\n${result.stderr ?? ''}\n`);
+  assert.equal(result.status, 0, `static audit failed for ${role} (${imageId}): ${(result.stderr ?? '').slice(0, 500)}`);
+  assert.ok(existsSync(outFile), `static audit produced no result for ${role}`);
+  return { audit: parseJsonFile(outFile), auditFile: outFile };
+}
+function roleCandidate(role, manifestFile, dir) {
+  const manifest = parseJsonFile(manifestFile);
+  const manifestSha256 = fileSha256(manifestFile);
+  const gitSha = manifest.snapshotSha;
+  assert.match(gitSha ?? '', /^[0-9a-f]{40}$/, `${role}: manifest snapshotSha missing`);
+  assert.equal(execFileSync('git', ['cat-file', '-t', gitSha], { cwd: ROOT, encoding: 'utf8' }).trim(), 'commit',
+    `${role}: snapshot Git object ${gitSha} is not a commit`);
+  const lb = manifest.services?.['leaderboard-service'];
+  assert.ok(lb?.imageId && /^sha256:[0-9a-f]{64}$/.test(lb.imageId), `${role}: manifest leaderboard imageId invalid`);
+  assert.equal(manifest.leaderboardImageId, lb.imageId, `${role}: manifest leaderboardImageId mismatch`);
+  const refInspect = docker(['image', 'inspect', '-f', '{{.Id}}', lb.ref]).trim();
+  const { audit, auditFile } = auditLeaderboardImage(role, lb.imageId, dir);
+  const gateFailures = [];
+  for (const gate of REQUIRED_GATES) if (audit.features?.[gate] !== true) gateFailures.push(`${gate}: expected true`);
+  if (audit.features?.consumerCallsUnconditionalRollback !== false) {
+    gateFailures.push('consumerCallsUnconditionalRollback: expected false');
+  }
+  for (const apiGate of ['hasRecordStatusChanged', 'hasLeaderboardRecordSource', 'hasSegmentMatchApi']) {
+    if (audit.api?.[apiGate] !== true) gateFailures.push(`api.${apiGate}: expected true`);
+  }
+  if (audit.imageId !== lb.imageId) gateFailures.push(`in-image ID ${audit.imageId} != manifest ${lb.imageId}`);
+  if (refInspect !== lb.imageId) gateFailures.push(`manifest ref ${lb.ref} resolves to ${refInspect}, not ${lb.imageId}`);
+  if (audit.jarSha256 !== lb.jarSha256) gateFailures.push(`in-image JAR ${audit.jarSha256} != manifest ${lb.jarSha256}`);
+  const revision = audit.labels?.['org.opencontainers.image.revision'];
+  if (revision !== gitSha) gateFailures.push(`image revision label ${revision} != Git SHA ${gitSha}`);
+  if (!audit.classTreeDigest || !audit.classCount) gateFailures.push('missing in-image class tree digest/count');
+  const qualified = gateFailures.length === 0;
+  const result = {
+    role, manifestPath: manifestFile.replaceAll('\\', '/'), manifestSha256,
+    label: manifest.label ?? null, gitSha, imageRef: lb.ref, imageId: lb.imageId,
+    manifestJarSha256: lb.jarSha256 ?? null, inImageJarSha256: audit.jarSha256,
+    jarSha256: audit.jarSha256, classTreeDigest: audit.classTreeDigest, classCount: audit.classCount,
+    api: audit.api, features: audit.features, gateFailures, qualified, auditFile: auditFile.replaceAll('\\', '/'),
+    published: false, publicationNote: 'local immutable build only; no registry push / release publication claimed'
+  };
+  return result;
+}
+function validatePinnedAppImages(manifestFile) {
+  const manifest = parseJsonFile(manifestFile);
+  const gitSha = manifest.snapshotSha;
+  const result = { manifestPath: manifestFile.replaceAll('\\', '/'), manifestSha256: fileSha256(manifestFile),
+    gitSha, label: manifest.label ?? null, services: {}, failures: [] };
+  for (const svc of APP_SERVICES) {
+    const entry = manifest.services?.[svc];
+    if (!entry?.imageId || !/^sha256:[0-9a-f]{64}$/.test(entry.imageId)) {
+      result.failures.push(`${svc}: manifest entry/imageId missing`); continue;
+    }
+    let refId = null;
+    let revision = null;
+    try {
+      refId = docker(['image', 'inspect', '-f', '{{.Id}}', entry.imageId]).trim();
+      revision = docker(['image', 'inspect', '-f', '{{index .Config.Labels "org.opencontainers.image.revision"}}', entry.imageId]).trim();
+    } catch (error) { result.failures.push(`${svc}: local image unavailable: ${error.message}`); }
+    if (refId !== entry.imageId) result.failures.push(`${svc}: local image ID ${refId} != manifest ${entry.imageId}`);
+    if (revision !== gitSha) result.failures.push(`${svc}: revision label ${revision} != candidate Git SHA ${gitSha}`);
+    result.services[svc] = { ref: entry.ref, imageId: entry.imageId, jarSha256: entry.jarSha256 ?? null,
+      labelRevision: revision };
+  }
+  result.valid = result.failures.length === 0;
+  return result;
+}
+async function buildAcceptPreflight(dir) {
+  mkdirSync(path.join(dir, 'audits'), { recursive: true });
+  const currentManifest = assertCandidateEnv('LB_ROLL_ACCEPT_CURRENT_MANIFEST');
+  const rollbackManifest = assertCandidateEnv('LB_ROLL_ACCEPT_ROLLBACK_MANIFEST');
+  const appManifest = process.env.LB_ROLL_ACCEPT_APP_MANIFEST
+    ? path.resolve(process.env.LB_ROLL_ACCEPT_APP_MANIFEST) : currentManifest;
+  const current = roleCandidate('current', currentManifest, dir);
+  const rollback = roleCandidate('rollback', rollbackManifest, dir);
+  const pinned = validatePinnedAppImages(appManifest);
+  const ports = {};
+  for (const [name, port] of Object.entries(PORTS)) ports[name] = { port, free: await portFree(port) };
+  let existingContainers = [];
+  let existingVolumes = [];
+  try {
+    const names = docker(['ps', '-a', '--format', '{{.Names}}']).split(/\r?\n/).filter(Boolean);
+    existingContainers = names.filter(name => name.startsWith(`${PROJECT}-`));
+    const volumes = docker(['volume', 'ls', '--format', '{{.Name}}']).split(/\r?\n/).filter(Boolean);
+    existingVolumes = volumes.filter(name => name.startsWith(`${PROJECT}_`) || name.startsWith(`${PROJECT}-`));
+  } catch (error) {
+    existingContainers = [`inspect-error: ${error.message}`];
+  }
+  const portsOk = Object.values(ports).every(row => row.free);
+  const containerNamespaceFree = existingContainers.length === 0 && existingVolumes.length === 0 && !existsSync(STATE_FILE);
+  const distinct = {
+    gitSha: current.gitSha !== rollback.gitSha,
+    imageId: current.imageId !== rollback.imageId,
+    jarSha256: current.jarSha256 !== rollback.jarSha256,
+    classTreeDigest: current.classTreeDigest !== rollback.classTreeDigest
+  };
+  const sameImage = current.imageId === rollback.imageId && current.jarSha256 === rollback.jarSha256
+    && current.classTreeDigest === rollback.classTreeDigest;
+  const strictBlockedReasons = [];
+  if (!current.qualified) strictBlockedReasons.push('current candidate failed static gates');
+  if (!rollback.qualified) strictBlockedReasons.push('rollback candidate failed static gates');
+  for (const [name, ok] of Object.entries(distinct)) if (!ok) strictBlockedReasons.push(`candidates are not distinct by ${name}`);
+  if (!pinned.valid) strictBlockedReasons.push(`pinned app manifest invalid: ${pinned.failures.join('; ')}`);
+  if (!portsOk) strictBlockedReasons.push('one or more isolated host ports are occupied');
+  if (!containerNamespaceFree) strictBlockedReasons.push('project container/volume namespace or state already exists');
+  const strictQualified = strictBlockedReasons.length === 0;
+  const sameImageRegressionQualified = ACCEPT_SAME_IMAGE && sameImage && current.qualified && rollback.qualified
+    && pinned.valid && portsOk && containerNamespaceFree;
+  const mode = strictQualified ? 'local-dual-candidate' : (sameImageRegressionQualified ? 'same-image-regression' : 'blocked');
+  const preflight = {
+    generatedAt: new Date().toISOString(), project: PROJECT, portOffset: PORT_OFFSET, ports,
+    portsOk, existingContainers, existingVolumes, containerNamespaceFree,
+    current, rollback, pinned, distinct, sameImage, strictQualified,
+    sameImageRegressionRequested: ACCEPT_SAME_IMAGE, sameImageRegressionQualified,
+    runnable: strictQualified || sameImageRegressionQualified,
+    mode, productionPublished: false,
+    labeling: strictQualified
+      ? '本地双候选演练：两份镜像均通过静态门禁且为真实不同构建，但均未发布'
+      : (sameImageRegressionQualified ? '同镜像回归：明确不代表混版本等价验证' : '未满足运行条件'),
+    strictBlockedReasons,
+    semantics: 'leaderboard-current and leaderboard-rollback both run independent-schema projection with shared leaderboard_db, Redis, RocketMQ consumer group and L1 disabled'
+  };
+  writeJson(path.join(dir, 'preflight.json'), preflight);
+  writeJson(path.join(dir, 'dual-image-manifest.json'), {
+    generatedAt: preflight.generatedAt, project: PROJECT, mode, productionPublished: false,
+    current: { gitSha: current.gitSha, imageId: current.imageId, imageRef: current.imageRef,
+      jarSha256: current.jarSha256, classTreeDigest: current.classTreeDigest, manifest: current.manifestPath,
+      audit: current.auditFile, qualified: current.qualified },
+    rollback: { gitSha: rollback.gitSha, imageId: rollback.imageId, imageRef: rollback.imageRef,
+      jarSha256: rollback.jarSha256, classTreeDigest: rollback.classTreeDigest, manifest: rollback.manifestPath,
+      audit: rollback.auditFile, qualified: rollback.qualified },
+    pinnedAppManifest: pinned.manifestPath,
+    pinnedAppImages: Object.fromEntries(Object.entries(pinned.services).map(([svc, row]) => [svc, row.imageId])),
+    distinct, strictQualified, strictBlockedReasons
+  });
+  writeFileSync(path.join(dir, 'plan-output.txt'), JSON.stringify(preflight, null, 2) + '\n');
+  return preflight;
+}
+async function commandAcceptPlan() {
+  const dir = process.env.LB_ROLL_ACCEPT_PLAN_DIR
+    ? path.resolve(process.env.LB_ROLL_ACCEPT_PLAN_DIR) : EVIDENCE;
+  const preflight = await buildAcceptPreflight(dir);
+  log(JSON.stringify({ project: PROJECT, mode: preflight.mode, runnable: preflight.runnable,
+    strictQualified: preflight.strictQualified, strictBlockedReasons: preflight.strictBlockedReasons,
+    current: { gitSha: preflight.current.gitSha, imageId: preflight.current.imageId,
+      jarSha256: preflight.current.jarSha256, classTreeDigest: preflight.current.classTreeDigest },
+    rollback: { gitSha: preflight.rollback.gitSha, imageId: preflight.rollback.imageId,
+      jarSha256: preflight.rollback.jarSha256, classTreeDigest: preflight.rollback.classTreeDigest },
+    distinct: preflight.distinct, evidenceDir: dir }, null, 2));
+  if (!preflight.runnable) process.exitCode = 1;
 }
 
 // ---------- commands ----------
@@ -1382,6 +1586,919 @@ async function commandBacklog() {
   log('Backlog catch-up + ordered takeover verified. All steps complete.');
 }
 
+// ---------- shared-projection, role-pinned local dual-candidate acceptance ----------
+const ACCEPT_FAILURES = [];
+const ACCEPT_PHASES = [];
+const BOARD_ROUTES = {
+  personal: '/api/leaderboard?type=overall&size=100',
+  clubs: '/api/leaderboard/clubs?period=overall&size=100',
+  segmentDefault: `/api/leaderboard/segments/${SEGMENT_ID}?size=100`,
+  segmentV1: `/api/leaderboard/segments/${SEGMENT_ID}?version=1&size=100`,
+  segmentV2: `/api/leaderboard/segments/${SEGMENT_ID}?version=2&size=100`
+};
+const gatewayBoardRoute = route => `/leaderboard${route}`;
+function acceptPass(id, message = '') { log(`PASS ${id}${message ? ': ' + message : ''}`); }
+function acceptFail(id, message, details = undefined) {
+  const item = { id, message, at: new Date().toISOString(), details };
+  ACCEPT_FAILURES.push(item);
+  log(`FAIL ${id}: ${message}`);
+}
+function acceptCheck(condition, id, message, details = undefined) {
+  if (!condition) { acceptFail(id, message, details); return false; }
+  acceptPass(id); return true;
+}
+async function acceptAttempt(id, message, probe, timeoutMs = 90_000, intervalMs = 1000) {
+  try { return await until(id, probe, timeoutMs, intervalMs); }
+  catch (error) { acceptCheck(false, id, `${message}: ${error.message}`); return null; }
+}
+async function acceptPhase(name, fn) {
+  const started = Date.now();
+  log(`\n=== accept phase ${name} ===`);
+  try {
+    const result = await fn();
+    ACCEPT_PHASES.push({ name, status: 'completed', ms: Date.now() - started,
+      failuresSoFar: ACCEPT_FAILURES.length });
+    return { ok: true, result };
+  } catch (error) {
+    ACCEPT_PHASES.push({ name, status: 'error', ms: Date.now() - started,
+      error: error.message, failuresSoFar: ACCEPT_FAILURES.length });
+    if (!ACCEPT_FAILURES.some(item => item.message.includes(error.message))) {
+      acceptFail(`phase:${name}`, error.message, error.stack?.split('\n').slice(0, 8));
+    }
+    return { ok: false, error };
+  }
+}
+function writeAcceptResult(state, startedAt, error = null) {
+  const status = ACCEPT_FAILURES.length === 0 && !error ? 'passed' : 'failed';
+  const result = {
+    generatedAt: new Date().toISOString(), startedAt, project: PROJECT, status,
+    failureCount: ACCEPT_FAILURES.length, failures: ACCEPT_FAILURES, phases: ACCEPT_PHASES,
+    evidenceDir: EVIDENCE.replaceAll('\\', '/'), mode: ACCEPT_SAME_IMAGE ? 'same-image-regression' : 'local-dual-candidate',
+    productionPublished: false, pointer: state?.pointer ?? null,
+    note: 'Leaderboard only: local, unpublished candidates. Not a production release claim.'
+  };
+  if (error) result.error = error.message;
+  writeJson(path.join(EVIDENCE, 'pipeline-result.json'), result);
+  writeJson(path.join(EVIDENCE, 'failed-assertions.json'), { count: ACCEPT_FAILURES.length, failures: ACCEPT_FAILURES });
+  log(`\nRESULT ${status}: ${ACCEPT_FAILURES.length} failed assertion(s). Evidence: ${EVIDENCE}`);
+}
+function rawContributions(state) {
+  return queryJson(state, `SELECT COALESCE(JSON_ARRAYAGG(JSON_OBJECT(
+    'recordId', record_id, 'userId', user_id, 'distance', distance, 'status', status,
+    'settledAt', DATE_FORMAT(settled_at, '%Y-%m-%d %H:%i:%s'))), JSON_ARRAY())
+    FROM (SELECT record_id, user_id, distance, status, settled_at
+          FROM leaderboard_db.leaderboard_contribution ORDER BY record_id) x;`);
+}
+function sharedDbData(state) {
+  const contributions = rawContributions(state);
+  const projection = queryJson(state, `SELECT COALESCE(JSON_ARRAYAGG(JSON_OBJECT(
+    'id', id, 'userId', user_id, 'status', status, 'version', version, 'visibility', visibility,
+    'sportType', sport_type, 'distance', distance, 'verifiedDistanceKm', verified_distance_km,
+    'validCoverageRatio', valid_coverage_ratio)), JSON_ARRAY())
+    FROM (SELECT * FROM leaderboard_db.sport_record ORDER BY id) x;`);
+  const source = queryJson(state, `SELECT COALESCE(JSON_ARRAYAGG(JSON_OBJECT(
+    'id', id, 'userId', user_id, 'status', status, 'version', version, 'visibility', visibility,
+    'sportType', sport_type, 'distance', distance, 'verifiedDistanceKm', verified_distance_km,
+    'validCoverageRatio', valid_coverage_ratio)), JSON_ARRAY())
+    FROM (SELECT * FROM record_db.sport_record ORDER BY id) x;`);
+  const clubAnchors = queryJson(state, `SELECT COALESCE(JSON_ARRAYAGG(JSON_OBJECT(
+    'recordId', record_id, 'clubId', club_id, 'userId', user_id, 'distanceMeters', distance_meters,
+    'weekStart', DATE_FORMAT(week_start, '%Y-%m-%d'), 'status', status,
+    'reversedAt', DATE_FORMAT(reversed_at, '%Y-%m-%d %H:%i:%s'))), JSON_ARRAY())
+    FROM (SELECT record_id, club_id, user_id, distance_meters, week_start, status, reversed_at
+          FROM leaderboard_db.club_distance_contribution ORDER BY record_id) x;`);
+  const efforts = queryJson(state, `SELECT COALESCE(JSON_ARRAYAGG(JSON_OBJECT(
+    'recordId', record_id, 'recordVersion', record_version, 'userId', user_id, 'segmentId', segment_id,
+    'segmentVersion', segment_version, 'lengthMeters', length_meters, 'elapsedSeconds', elapsed_seconds)), JSON_ARRAY())
+    FROM (SELECT * FROM leaderboard_db.leaderboard_segment_effort ORDER BY record_id, segment_id, segment_version) x;`);
+  const jobs = queryJson(state, `SELECT COALESCE(JSON_ARRAYAGG(JSON_OBJECT(
+    'recordId', record_id, 'recordVersion', record_version, 'completedVersion', completed_version)), JSON_ARRAY())
+    FROM (SELECT * FROM leaderboard_db.leaderboard_segment_job ORDER BY record_id) x;`);
+  const daily = queryJson(state, `SELECT COALESCE(JSON_ARRAYAGG(JSON_OBJECT(
+    'statDate', DATE_FORMAT(stat_date, '%Y-%m-%d'), 'userId', user_id, 'totalDistance', total_distance,
+    'recordCount', record_count)), JSON_ARRAY())
+    FROM (SELECT * FROM leaderboard_db.leaderboard_daily_summary ORDER BY stat_date, user_id) x;`);
+  return { contributions, projection, source, clubAnchors, efforts, jobs, daily };
+}
+function sharedRedisData(state) {
+  const weeklyKeys = redisCli(state, 'KEYS', 'leaderboard:club:weekly:*').split(/\r?\n/).filter(Boolean).sort();
+  const memberKeys = redisCli(state, 'KEYS', 'leaderboard:club:member:*').split(/\r?\n/).filter(Boolean).sort();
+  return {
+    overall: zsetSnapshot(state, 'leaderboard:overall'),
+    clubOverall: zsetSnapshot(state, 'leaderboard:club:overall'),
+    clubWeekly: Object.fromEntries(weeklyKeys.map(key => [key, zsetSnapshot(state, key)])),
+    clubMembers: Object.fromEntries(memberKeys.map(key => [key, zsetSnapshot(state, key)]))
+  };
+}
+function sharedProblems(snapshot) {
+  const problems = [];
+  const { contributions, projection, source, clubAnchors, efforts, jobs } = snapshot.db;
+  const srcMap = Object.fromEntries(source.map(row => [String(row.id), row]));
+  const prjMap = Object.fromEntries(projection.map(row => [String(row.id), row]));
+  for (const id of new Set([...Object.keys(srcMap), ...Object.keys(prjMap)])) {
+    const src = srcMap[id]; const prj = prjMap[id];
+    if (!src) { if (prj && prj.status !== null) problems.push({ check: 'deleted-projection-not-tombstone', id }); continue; }
+    if (!prj) { problems.push({ check: 'missing-projection', id }); continue; }
+    for (const field of ['userId', 'status', 'version', 'visibility', 'sportType', 'distance',
+      'verifiedDistanceKm', 'validCoverageRatio']) {
+      if (typeof src[field] === 'number' && typeof prj[field] === 'number') {
+        if (Math.abs(src[field] - prj[field]) > 1e-6) problems.push({ check: 'projection-mismatch', id, field,
+          source: src[field], projection: prj[field] });
+      } else if ((src[field] ?? null) !== (prj[field] ?? null)) {
+        problems.push({ check: 'projection-mismatch', id, field, source: src[field] ?? null, projection: prj[field] ?? null });
+      }
+    }
+  }
+  const active = contributions.filter(row => Number(row.status) === 0);
+  const byRecord = Object.fromEntries(contributions.map(row => [String(row.recordId), row]));
+  for (const row of projection) {
+    if (row.status === null) continue;
+    const eligible = Number(row.visibility) === 0 && [2, 5].includes(Number(row.status))
+      && Number(row.verifiedDistanceKm ?? row.distance ?? 0) > 0;
+    const c = byRecord[String(row.id)];
+    if (eligible) {
+      const expected = Number(row.verifiedDistanceKm ?? row.distance);
+      if (!c || Number(c.status) !== 0) problems.push({ check: 'visible-pass-missing-active', id: row.id, contribution: c ?? null });
+      else if (Math.abs(Number(c.distance) - expected) > 1e-6 || Number(c.userId) !== Number(row.userId)) {
+        problems.push({ check: 'visible-pass-contribution-mismatch', id: row.id, expected, contribution: c });
+      }
+    } else if (c && Number(c.status) === 0) {
+      problems.push({ check: 'ineligible-record-active', id: row.id, projection: row, contribution: c });
+    }
+  }
+  for (const row of active) {
+    const prj = prjMap[String(row.recordId)];
+    const eligible = prj && prj.status !== null && Number(prj.visibility) === 0
+      && [2, 5].includes(Number(prj.status)) && Number(prj.verifiedDistanceKm ?? prj.distance ?? 0) > 0;
+    if (!eligible) problems.push({ check: 'active-contribution-without-eligible-projection', recordId: row.recordId,
+      contribution: row, projection: prj ?? null });
+  }
+  for (const row of active) if (!row.settledAt) problems.push({ check: 'active-missing-settled-at', id: row.recordId });
+  for (const row of jobs) if (Number(row.completedVersion) < Number(row.recordVersion)) {
+    problems.push({ check: 'pending-segment-job', id: row.recordId, row });
+  }
+  for (const row of efforts) {
+    const prj = prjMap[String(row.recordId)];
+    if (!prj || prj.status === null || Number(prj.visibility) !== 0 || ![2, 5].includes(Number(prj.status))
+      || Number(prj.version) !== Number(row.recordVersion)) {
+      problems.push({ check: 'effort-for-ineligible-or-stale-record', effort: row, projection: prj ?? null });
+    }
+  }
+  const expectedOverall = {};
+  for (const row of active) {
+    const key = String(row.userId);
+    expectedOverall[key] = (expectedOverall[key] ?? 0) + Number(row.distance);
+  }
+  for (const key of new Set([...Object.keys(expectedOverall), ...Object.keys(snapshot.redis.overall)])) {
+    if (Math.abs((expectedOverall[key] ?? 0) - Number(snapshot.redis.overall[key] ?? 0)) > 1e-6) {
+      problems.push({ check: 'overall-redis-mismatch', userId: key, db: expectedOverall[key] ?? 0,
+        redis: snapshot.redis.overall[key] ?? 0 });
+    }
+  }
+  const liveIds = new Set(projection.filter(row => row.status !== null).map(row => String(row.id)));
+  const eligibleIds = new Set(projection.filter(row => row.status !== null
+    && Number(row.visibility) === 0 && [2, 5].includes(Number(row.status))
+    && Number(row.verifiedDistanceKm ?? row.distance ?? 0) > 0).map(row => String(row.id)));
+  const clubRows = clubAnchors.filter(row => Number(row.status) === 1);
+  const expectedClub = {};
+  const expectedWeekly = {};
+  const expectedMembers = {};
+  for (const row of clubRows) {
+    const key = String(row.clubId);
+    expectedClub[key] = (expectedClub[key] ?? 0) + Number(row.distanceMeters);
+    const wk = `leaderboard:club:weekly:${row.weekStart}`;
+    expectedWeekly[wk] ??= {};
+    expectedWeekly[wk][key] = (expectedWeekly[wk][key] ?? 0) + Number(row.distanceMeters);
+    const mk = `leaderboard:club:member:${key}`;
+    expectedMembers[mk] ??= {};
+    expectedMembers[mk][String(row.userId)] = (expectedMembers[mk][String(row.userId)] ?? 0) + Number(row.distanceMeters);
+    if (!liveIds.has(String(row.recordId))) problems.push({ check: 'orphan-active-club-anchor', row });
+    if (!eligibleIds.has(String(row.recordId))) problems.push({ check: 'active-club-anchor-for-ineligible-record', row });
+  }
+  for (const key of new Set([...Object.keys(expectedClub), ...Object.keys(snapshot.redis.clubOverall)])) {
+    if (Math.abs((expectedClub[key] ?? 0) - Number(snapshot.redis.clubOverall[key] ?? 0)) > 1e-6) {
+      problems.push({ check: 'club-overall-redis-mismatch', clubId: key, db: expectedClub[key] ?? 0,
+        redis: snapshot.redis.clubOverall[key] ?? 0 });
+    }
+  }
+  for (const [label, expected, actual] of [['club-weekly', expectedWeekly, snapshot.redis.clubWeekly],
+    ['club-members', expectedMembers, snapshot.redis.clubMembers]]) {
+    for (const key of new Set([...Object.keys(expected), ...Object.keys(actual)])) {
+      for (const id of new Set([...Object.keys(expected[key] ?? {}), ...Object.keys(actual[key] ?? {})])) {
+        if (Math.abs((expected[key]?.[id] ?? 0) - Number(actual[key]?.[id] ?? 0)) > 1e-6) {
+          problems.push({ check: `${label}-redis-mismatch`, key, id, db: expected[key]?.[id] ?? 0,
+            redis: actual[key]?.[id] ?? 0 });
+        }
+      }
+    }
+  }
+  return problems;
+}
+function sharedSnapshot(state) {
+  return { db: sharedDbData(state), redis: sharedRedisData(state) };
+}
+async function waitSharedConverged(state, label, timeoutMs = 180_000) {
+  return until(`${label}: shared projection, Redis and segment queue converged`, async () => {
+    const snapshot = sharedSnapshot(state);
+    const problems = sharedProblems(snapshot);
+    return problems.length === 0 ? snapshot : false;
+  }, timeoutMs, 1500);
+}
+async function captureAcceptBoards(state) {
+  const direct = {};
+  for (const track of TRACKS) {
+    direct[track] = {};
+    for (const [name, route] of Object.entries(BOARD_ROUTES)) {
+      direct[track][name] = await directGet(state, track, route);
+    }
+  }
+  const gateway = {};
+  for (const [name, route] of Object.entries(BOARD_ROUTES)) {
+    gateway[name] = await callOk(gatewayBoardRoute(route), { token: state.users.viewer.token });
+  }
+  return { direct, gateway };
+}
+async function captureAcceptState(state, label) {
+  const boards = await captureAcceptBoards(state);
+  const shared = sharedSnapshot(state);
+  const snapshot = {
+    label, at: new Date().toISOString(), pointer: state.pointer,
+    requestedRoleImages: state.images, trackContainers: trackContainers(state),
+    boards, db: shared.db, redis: shared.redis
+  };
+  writeJson(path.join(EVIDENCE, 'snapshots', `${label}.json`), snapshot);
+  writeJson(path.join(EVIDENCE, 'ledgers', `${label}.json`), {
+    label, at: snapshot.at, source: shared.db.source, contributions: shared.db.contributions,
+    clubAnchors: shared.db.clubAnchors, efforts: shared.db.efforts, jobs: shared.db.jobs
+  });
+  return snapshot;
+}
+const boardRecordIds = rows => (rows ?? []).map(row => Number(row.recordId));
+function checkAcceptBoards(state, snapshot, label, expected) {
+  for (const name of Object.keys(BOARD_ROUTES)) {
+    const cur = snapshot.boards.direct.current[name];
+    const rb = snapshot.boards.direct.rollback[name];
+    const gw = snapshot.boards.gateway[name];
+    acceptCheck(Array.isArray(cur) && cur.length > 0, `board:${label}:${name}:current-nonempty`,
+      `${label} ${name} board on current is empty`, cur);
+    acceptCheck(JSON.stringify(cur) === JSON.stringify(rb), `board:${label}:${name}:both-replicas-equal`,
+      `${label} ${name} differs between current and rollback read surfaces`, { current: cur, rollback: rb });
+    acceptCheck(JSON.stringify(gw) === JSON.stringify(cur), `board:${label}:${name}:gateway-equals-shared-state`,
+      `${label} ${name} gateway response differs from shared projection`, { gateway: gw, current: cur });
+  }
+  const gw = snapshot.boards.gateway;
+  acceptCheck(JSON.stringify(boardRecordIds(gw.segmentDefault)) === JSON.stringify(boardRecordIds(gw.segmentV2)),
+    `board:${label}:default-equals-v2`, `${label} default segment board differs from explicit v2`, gw);
+  acceptCheck(JSON.stringify(boardRecordIds(gw.segmentV1)) === JSON.stringify(expected.v1),
+    `board:${label}:v1-history`, `${label} v1 history mismatch`, { expected: expected.v1,
+      actual: boardRecordIds(gw.segmentV1) });
+  acceptCheck(JSON.stringify(boardRecordIds(gw.segmentDefault)) === JSON.stringify(expected.v2),
+    `board:${label}:v2-current`, `${label} v2/default board mismatch`, { expected: expected.v2,
+      actual: boardRecordIds(gw.segmentDefault) });
+  const clubIds = new Set((gw.clubs ?? []).map(row => Number(row.clubId)));
+  acceptCheck([state.clubs.alpha.id, state.clubs.beta.id].every(id => clubIds.has(Number(id))),
+    `board:${label}:running-clubs`, `${label} running-club board does not include both fixture clubs`, gw.clubs);
+  const personalIds = new Set((gw.personal ?? []).map(row => Number(row.userId)));
+  acceptCheck(expected.personal.every(id => personalIds.has(Number(id))), `board:${label}:personal-members`,
+    `${label} personal board misses expected active users`, { expected: expected.personal,
+      actual: [...personalIds] });
+  acceptCheck(gw.personal.some(row => Number(row.userId) === Number(state.users.e.id)), `board:${label}:e-present`,
+    `${label} stable record-E owner is absent from personal board`);
+  if (expected.newH) acceptCheck(personalIds.has(Number(state.users.h.id)), `board:${label}:new-record-owner`,
+    `${label} owner of post-rollback new record is absent from personal board`);
+  const problems = sharedProblems(snapshot);
+  acceptCheck(problems.length === 0, `consistency:${label}`, `${label}: ${problems.length} DB/Redis/projection problems`, problems.slice(0, 30));
+  writeJson(path.join(EVIDENCE, 'consistency', `${label}.json`), { label, problems,
+    activeContributions: snapshot.db.contributions.filter(row => Number(row.status) === 0).length,
+    pointer: snapshot.pointer });
+}
+async function acceptRouteProof(state, label, target) {
+  const other = target === 'current' ? 'rollback' : 'current';
+  const attempts = [];
+  let before; let after; let requests = []; let delta;
+  for (let attempt = 1; attempt <= 6; attempt += 1) {
+    // LoadBalancer discovery cache TTL is 2s. Allow an attempt to warm/drain that cache;
+    // only the final clean attempt is used as routing evidence.
+    await sleep(attempt === 1 ? 2500 : 3000);
+    const beforeAttempt = { current: await httpRequestCount(state, 'current'), rollback: await httpRequestCount(state, 'rollback') };
+    const requestsAttempt = [];
+    for (const [name, route] of Object.entries(BOARD_ROUTES)) {
+      const data = await callOk(gatewayBoardRoute(route), { token: state.users.viewer.token });
+      requestsAttempt.push({ name, route: gatewayBoardRoute(route), ok: true, entries: data.length });
+    }
+    await sleep(1500);
+    const afterAttempt = { current: await httpRequestCount(state, 'current'), rollback: await httpRequestCount(state, 'rollback') };
+    const deltaAttempt = { current: afterAttempt.current - beforeAttempt.current,
+      rollback: afterAttempt.rollback - beforeAttempt.rollback };
+    attempts.push({ attempt, before: beforeAttempt, after: afterAttempt, delta: deltaAttempt });
+    before = beforeAttempt; after = afterAttempt; requests = requestsAttempt; delta = deltaAttempt;
+    if (afterAttempt[target] != null && beforeAttempt[target] != null
+      && deltaAttempt[target] >= requestsAttempt.length && deltaAttempt[other] === 0) break;
+  }
+  const hosts = await nacosHosts('leaderboard-service');
+  const proof = { label, generatedAt: new Date().toISOString(), pointer: target, before, after, delta,
+    requests, attempts, nacosPointer: hosts.map(host => ({ ip: host.ip, port: host.port, ephemeral: host.ephemeral,
+      healthy: host.healthy, enabled: host.enabled })), trackContainers: trackContainers(state) };
+  writeJson(path.join(EVIDENCE, 'routing', `${label}.json`), proof);
+  acceptCheck(delta[target] >= requests.length, `routing:${label}:target-count`,
+    `${label}: ${target} request counter delta ${delta[target]} < ${requests.length}`, proof);
+  acceptCheck(delta[other] === 0, `routing:${label}:other-unchanged`,
+    `${label}: other replica counter changed by ${delta[other]}`, proof);
+  acceptCheck(hosts.length === 1 && hosts[0].ip === containerIp(state, `leaderboard-${target}`)
+    && Number(hosts[0].port) === 8084, `routing:${label}:single-persistent-pointer`,
+    `${label}: leaderboard-service pointer is not the single target container IP`, hosts);
+  return proof;
+}
+function captureAcceptContainers(state, label) {
+  const nonLeaderboard = snapshotContainers(state);
+  const leaderboards = trackContainers(state);
+  writeJson(path.join(EVIDENCE, 'containers', `${label}.json`), { at: new Date().toISOString(), nonLeaderboard, leaderboards });
+  writeFileSync(path.join(EVIDENCE, 'containers', `${label}.txt`),
+    nonLeaderboard.map(row => `${row.name}|${row.image}|${row.imageId}|${row.startedAt}|${row.status}`).join('\n') + '\n'
+    + leaderboards.map(row => `${row.container}|${row.image}|${row.imageId}|${row.startedAt}|${row.status}`).join('\n') + '\n');
+  return { nonLeaderboard, leaderboards };
+}
+function checkContainerScope(state, baseline, current, label) {
+  const beforeMap = Object.fromEntries(baseline.nonLeaderboard.map(row => [row.name, row]));
+  const changed = [];
+  for (const row of current.nonLeaderboard) {
+    const old = beforeMap[row.name];
+    if (!old || old.imageId !== row.imageId || old.image !== row.image || old.startedAt !== row.startedAt || old.status !== row.status) {
+      changed.push({ before: old ?? null, after: row });
+    }
+  }
+  acceptCheck(changed.length === 0, `scope:${label}:non-leaderboard-image-startedAt-unchanged`,
+    `${label} changed Image/StartedAt/status outside leaderboard: ${changed.map(row => row.after.name).join(', ')}`, changed);
+  const leaderboardChanges = [];
+  for (const row of current.leaderboards) {
+    const old = baseline.leaderboards.find(item => item.track === row.track);
+    if (!old || old.startedAt !== row.startedAt || old.imageId !== row.imageId || old.image !== row.image) {
+      leaderboardChanges.push({ before: old ?? null, after: row });
+    }
+  }
+  acceptCheck(leaderboardChanges.length === 0, `scope:${label}:leaderboard-containers-not-restarted`,
+    `${label} restarted/replaced a leaderboard container instead of only switching the pointer`, leaderboardChanges);
+  for (const track of TRACKS) {
+    const row = current.leaderboards.find(item => item.track === track);
+    acceptCheck(row?.imageId === preplanRoleImageIds[track], `scope:${label}:${track}-role-image`,
+      `${label} ${track} runs ${row?.imageId}, expected ${preplanRoleImageIds[track]}`, row);
+  }
+  for (const svc of APP_SERVICES) {
+    const row = current.nonLeaderboard.find(item => item.service === svc);
+    acceptCheck(row?.imageId === globalThis.__acceptPinned[svc].imageId, `scope:${label}:${svc}-pinned-manifest`,
+      `${label} ${svc} image ${row?.imageId} != pinned ${globalThis.__acceptPinned[svc].imageId}`, row);
+  }
+  return { changed, leaderboardChanges };
+}
+let preplanRoleImageIds = {};
+
+async function createAcceptClub(state, key, founder, members, displayName) {
+  state.clubs ??= {};
+  if (!state.clubs[key]) {
+    const club = await callOk('/user/api/clubs', { token: founder.token, method: 'POST',
+      body: { name: `${displayName} ${randomBytes(3).toString('hex')}` } });
+    assert.ok(Number(club.id) > 0, `club creation failed for ${key}`);
+    state.clubs[key] = { id: Number(club.id), name: club.name };
+    saveState(state);
+  }
+  const clubId = Number(state.clubs[key].id);
+  for (const member of members) {
+    const mine = await callOk('/user/api/clubs/my', { token: member.token });
+    if (!mine || Number(mine.id) !== clubId) {
+      await callOk(`/user/api/clubs/${clubId}/join`, { token: member.token, method: 'POST' });
+    }
+    // Synthetic activities are backdated. Backdate membership so club attribution uses the
+    // historical membership period, the same fixture technique as smoke-record-workflow.
+    mysql(state, `UPDATE user_db.club_membership_period SET joined_at = NOW(3) - INTERVAL 30 DAY
+      WHERE user_id=${Number(member.id)} AND club_id=${clubId} AND ended_at IS NULL;`);
+  }
+  // The founder is also a member; without backdating the founder's period the clubAt
+  // lookup for a synthetic backdated activity returns no club for that founder.
+  mysql(state, `UPDATE user_db.club_membership_period SET joined_at = NOW(3) - INTERVAL 30 DAY
+    WHERE user_id=${Number(founder.id)} AND club_id=${clubId} AND ended_at IS NULL;`);
+  for (const member of [founder, ...members]) {
+    await until(`${key}: ${member.nickname} membership visible`, async () => {
+      const mine = await callOk('/user/api/clubs/my', { token: member.token });
+      return mine && Number(mine.id) === clubId;
+    }, 30_000, 500);
+  }
+}
+async function waitEffortCount(state, recordId, version, expectedCount) {
+  await until(`record ${recordId} has ${expectedCount} effort(s) for segment version ${version}`, async () =>
+    Number(scalar(state, `SELECT COUNT(*) FROM leaderboard_db.leaderboard_segment_effort
+      WHERE record_id=${Number(recordId)} AND segment_id=${SEGMENT_ID} AND segment_version=${Number(version)};`)) === expectedCount,
+  120_000, 1000);
+}
+async function waitContributionState(state, recordId, active, timeoutMs = 120_000) {
+  await until(`record ${recordId} contribution ${active ? 'ACTIVE and settled' : 'withdrawn'}`, async () => {
+    const raw = scalar(state, `SELECT CONCAT(COALESCE(status, 'NULL'), '|', COALESCE(distance, 0), '|',
+      COALESCE(DATE_FORMAT(settled_at, '%Y-%m-%d %H:%i:%s'), 'NULL'))
+      FROM leaderboard_db.leaderboard_contribution WHERE record_id=${Number(recordId)};`);
+    if (!raw) return !active;
+    const [status, , settled] = raw.split('|');
+    return active ? status === '0' && settled !== 'NULL' : status !== '0';
+  }, timeoutMs, 1000);
+}
+function contributionStateFull(state, recordId) {
+  const row = queryRowJson(state, `SELECT JSON_OBJECT('status', status, 'distance', distance,
+    'settledAt', DATE_FORMAT(settled_at, '%Y-%m-%d %H:%i:%s'), 'userId', user_id) AS x
+    FROM leaderboard_db.leaderboard_contribution WHERE record_id=${Number(recordId)};`);
+  const userId = Number(row?.userId ?? scalar(state, `SELECT user_id FROM leaderboard_db.leaderboard_contribution WHERE record_id=${Number(recordId)};`));
+  const redis = zsetSnapshot(state, 'leaderboard:overall');
+  return { row, redisScore: Number(redis[String(userId)] ?? 0), overall: redis };
+}
+async function sendProjectionEvent(state, tag, event, queueId = null) {
+  const args = ['exec', `${state.project}-rocketmq-broker`, 'sh', 'mqadmin', 'sendMessage',
+    '-n', 'rocketmq-namesrv:9876', '-t', 'record-verify-events', '-c', tag,
+    '-p', JSON.stringify(event), '-k', event.eventId];
+  if (queueId != null) args.push('-b', 'broker-a', '-i', String(queueId));
+  const raw = docker(args).trim();
+  if (!raw.includes('SEND_OK')) throw new Error(`RocketMQ sendMessage did not return SEND_OK: ${raw.slice(0, 300)}`);
+  return raw;
+}
+function eventLogCount(state, role, eventId) {
+  return logCount(state, `leaderboard-${role}`, eventId);
+}
+async function duplicateVersionedEvent(state) {
+  const recordId = state.records.e.recordId;
+  const source = queryRowJson(state, `SELECT JSON_OBJECT('version', version, 'status', status, 'userId', user_id) AS x
+    FROM record_db.sport_record WHERE id=${Number(recordId)};`);
+  const before = contributionStateFull(state, recordId);
+  const boardBefore = await callOk(gatewayBoardRoute(BOARD_ROUTES.personal), { token: state.users.viewer.token });
+  const eventId = `accept-duplicate-${randomUUID()}`;
+  const event = { eventId, recordId, userId: source.userId, recordVersion: source.version,
+    status: source.status, occurredAt: new Date().toISOString().slice(0, 19) };
+  const sends = [];
+  for (let round = 0; round < 3; round += 1) {
+    for (let qid = 0; qid < 8; qid += 1) {
+      for (let copy = 0; copy < 2; copy += 1) {
+        try { sends.push({ qid, copy, raw: await sendProjectionEvent(state, 'RECORD_STATUS_CHANGED', event, qid) }); }
+        catch (error) { sends.push({ qid, copy, error: error.message }); }
+      }
+    }
+    let processed = false;
+    try {
+      processed = await until(`duplicate event attempt ${round + 1} observed in new current`, async () =>
+        eventLogCount(state, 'current', eventId) >= 2, 20_000, 500);
+    } catch { /* optional warm-up attempt; the final assertion below records the result */ }
+    if (processed) break;
+  }
+  await sleep(1500);
+  const after = contributionStateFull(state, recordId);
+  const boardAfter = await callOk(gatewayBoardRoute(BOARD_ROUTES.personal), { token: state.users.viewer.token });
+  const processedByCurrent = eventLogCount(state, 'current', eventId);
+  const unchanged = after.row?.status === before.row?.status
+    && Number(after.row?.distance) === Number(before.row?.distance)
+    && after.row?.settledAt === before.row?.settledAt && after.redisScore === before.redisScore
+    && JSON.stringify(boardAfter) === JSON.stringify(boardBefore);
+  const verdict = { at: new Date().toISOString(), eventId, recordId, event, sends,
+    processedByCurrent, before, after, unchanged,
+    currentLogLines: tailLogs(state, 'leaderboard-current', eventId, 20) };
+  writeJson(path.join(EVIDENCE, 'events', 'duplicate-versioned.json'), verdict);
+  acceptCheck(processedByCurrent >= 2, 'event:duplicate:processed-by-eventId',
+    `new current candidate did not log duplicate event ${eventId} at least twice (${processedByCurrent})`, verdict);
+  acceptCheck(unchanged, 'event:duplicate:state-score-settledAt-unchanged',
+    'duplicate version event changed contribution status/distance, score, settled_at or personal board', verdict);
+  return verdict;
+}
+async function lateVersionedRejection(state) {
+  const recordId = state.records.e.recordId;
+  const source = queryRowJson(state, `SELECT JSON_OBJECT('version', version, 'status', status, 'userId', user_id) AS x
+    FROM record_db.sport_record WHERE id=${Number(recordId)};`);
+  const before = contributionStateFull(state, recordId);
+  const boardBefore = await callOk(gatewayBoardRoute(BOARD_ROUTES.personal), { token: state.users.viewer.token });
+  const byQueue = [];
+  for (let qid = 0; qid < 8; qid += 1) {
+    const eventId = `accept-late-versioned-${qid}-${randomUUID()}`;
+    const event = { eventId, recordId, userId: source.userId,
+      recordVersion: Math.max(0, Number(source.version) - 1), status: 3,
+      occurredAt: new Date().toISOString().slice(0, 19) };
+    let raw = null; let error = null;
+    try { raw = await sendProjectionEvent(state, 'RECORD_STATUS_CHANGED', event, qid); }
+    catch (caught) { error = caught.message; }
+    byQueue.push({ qid, eventId, event, raw, error });
+  }
+  const processed = await acceptAttempt('event:late-versioned:new-current-processed-by-eventId',
+    'no versioned late rejection event was observed in the new current candidate log', async () =>
+      byQueue.find(row => eventLogCount(state, 'current', row.eventId) > 0) ?? false, 45_000, 500);
+  await sleep(2000);
+  const after = contributionStateFull(state, recordId);
+  const boardAfter = await callOk(gatewayBoardRoute(BOARD_ROUTES.personal), { token: state.users.viewer.token });
+  const logged = byQueue.map(row => ({ eventId: row.eventId, qid: row.qid,
+    currentLogCount: eventLogCount(state, 'current', row.eventId),
+    rollbackLogCount: eventLogCount(state, 'rollback', row.eventId) }))
+    .filter(row => row.currentLogCount > 0 || row.rollbackLogCount > 0);
+  const verdict = { at: new Date().toISOString(), recordId, source, staleRecordVersion: Math.max(0, Number(source.version) - 1),
+    byQueue, selectedEventId: processed?.eventId ?? null, processedLogs: logged,
+    currentLogLines: processed ? tailLogs(state, 'leaderboard-current', processed.eventId, 20) : [],
+    before, after, boardUnchanged: JSON.stringify(boardAfter) === JSON.stringify(boardBefore),
+    unchanged: after.row?.status === before.row?.status
+      && Number(after.row?.distance) === Number(before.row?.distance)
+      && after.row?.settledAt === before.row?.settledAt && after.redisScore === before.redisScore
+      && JSON.stringify(boardAfter) === JSON.stringify(boardBefore) };
+  writeJson(path.join(EVIDENCE, 'events', 'late-versioned-rejection.json'), verdict);
+  acceptCheck(!!processed, 'event:late-versioned:processed-by-eventId',
+    'versioned late rejection was not processed by the current candidate (no eventId in logs)', verdict);
+  acceptCheck(verdict.unchanged, 'event:late-versioned:state-score-settledAt-unchanged',
+    'versioned late rejection changed contribution status/distance, score, settled_at or personal board', verdict);
+  acceptCheck(before.row?.settledAt != null && after.row?.settledAt === before.row?.settledAt,
+    'event:late-versioned:original-settled-at-preserved',
+    'original settled_at was not preserved across the stale rejection', verdict);
+  return verdict;
+}
+async function oldFormatRejection(state) {
+  const recordId = state.records.e.recordId;
+  const source = queryRowJson(state, `SELECT JSON_OBJECT('version', version, 'status', status, 'userId', user_id) AS x
+    FROM record_db.sport_record WHERE id=${Number(recordId)};`);
+  const before = contributionStateFull(state, recordId);
+  const boardBefore = await callOk(gatewayBoardRoute(BOARD_ROUTES.personal), { token: state.users.viewer.token });
+  const eventId = `accept-legacy-unsubscribed-${randomUUID()}`;
+  const event = { eventId, recordId, userId: source.userId, eventType: 'REJECTED',
+    occurredAt: new Date().toISOString().slice(0, 19) };
+  const sends = [];
+  for (let qid = 0; qid < 8; qid += 1) {
+    try { sends.push({ qid, raw: await sendProjectionEvent(state, 'REJECTED', event, qid) }); }
+    catch (error) { sends.push({ qid, error: error.message }); }
+  }
+  await sleep(10_000);
+  const after = contributionStateFull(state, recordId);
+  const boardAfter = await callOk(gatewayBoardRoute(BOARD_ROUTES.personal), { token: state.users.viewer.token });
+  const logs = {};
+  for (const role of TRACKS) {
+    const text = docker(['logs', `${state.project}-leaderboard-${role}`]);
+    logs[role] = {
+      eventIdOccurrences: eventLogCount(state, role, eventId),
+      subscriptionLines: text.split(/\r?\n/).filter(line => line.includes('tags=') && line.includes('group=')).slice(-3)
+    };
+  }
+  const versionedSubscription = logs.current.subscriptionLines.some(line =>
+    line.includes('RECORD_STATUS_CHANGED || RECORD_VISIBILITY_CHANGED || CLUB_CONTRIBUTION_CHANGED'))
+    && logs.rollback.subscriptionLines.some(line =>
+      line.includes('RECORD_STATUS_CHANGED || RECORD_VISIBILITY_CHANGED || CLUB_CONTRIBUTION_CHANGED'));
+  const legacySubscriptionAbsent = ![logs.current, logs.rollback].some(logsRole =>
+    logsRole.subscriptionLines.some(line => line.includes('VERIFIED || REJECTED')));
+  const verdict = { at: new Date().toISOString(), eventId, event, sends, logs, before, after,
+    boardUnchanged: JSON.stringify(boardAfter) === JSON.stringify(boardBefore),
+    unchanged: after.row?.status === before.row?.status
+      && Number(after.row?.distance) === Number(before.row?.distance)
+      && after.row?.settledAt === before.row?.settledAt && after.redisScore === before.redisScore
+      && JSON.stringify(boardAfter) === JSON.stringify(boardBefore) };
+  writeJson(path.join(EVIDENCE, 'events', 'legacy-format-rejection.json'), verdict);
+  acceptCheck(versionedSubscription && legacySubscriptionAbsent, 'event:old-format:not-subscribed-by-both',
+    'both projection replicas must subscribe only to versioned tags, not legacy VERIFIED/REJECTED', logs);
+  acceptCheck(logs.current.eventIdOccurrences === 0 && logs.rollback.eventIdOccurrences === 0,
+    'event:old-format:never-processed-by-eventId',
+    'an unsubscribed legacy rejection eventId appeared in a leaderboard consumer log', logs);
+  acceptCheck(verdict.unchanged, 'event:old-format:no-effect-on-state-score-settledAt',
+    'legacy-format rejection changed contribution status/distance, score, settled_at or personal board', verdict);
+  return verdict;
+}
+
+async function commandAcceptDown() {
+  if (existsSync(COMPOSE_FILE)) {
+    dockerInherit(['compose', '-p', PROJECT, '-f', COMPOSE_FILE, 'down', '-v', '--remove-orphans']);
+  }
+  rmSync(STATE_FILE, { force: true });
+  log(`Stopped and removed only project ${PROJECT}. Acceptance evidence was kept.`);
+}
+
+async function commandAcceptRun() {
+  const startedAt = new Date().toISOString();
+  let state;
+  let fatal = null;
+  try {
+    const preflight = await buildAcceptPreflight(EVIDENCE);
+    globalThis.__acceptPinned = preflight.pinned.services;
+    preplanRoleImageIds = { current: preflight.current.imageId, rollback: preflight.rollback.imageId };
+    acceptCheck(preflight.runnable, 'preflight:runnable',
+      `candidate plan is not runnable: ${preflight.strictBlockedReasons.join('; ')}`);
+    acceptCheck(preflight.mode === 'local-dual-candidate' || preflight.mode === 'same-image-regression',
+      'preflight:explicit-mode', `unexpected acceptance mode ${preflight.mode}`);
+    if (!preflight.runnable) throw new Error('preflight blocked; no containers started');
+    const envMap = prepareEnv();
+    const roleImages = { current: preflight.current, rollback: preflight.rollback };
+    const { lbUser, lbPassword } = prepareCompose(envMap, {
+      roleImages, pinnedImages: preflight.pinned.services, settleIntervalMs: 12000
+    });
+    state = {
+      project: PROJECT, createdAt: new Date().toISOString(), ports: PORTS,
+      image: roleImages.current, images: roleImages, pinnedAppImages: preflight.pinned.services,
+      lbUser, lbPassword, pointer: null, users: {}, phases: {}, segment: null, records: {}, clubs: {},
+      tokens: { governance: envMap.GOVERNANCE_TOKEN, internal: envMap.INTERNAL_API_TOKEN,
+        jwt: envMap.JWT_SECRET, appAuthJwt: envMap.APP_AUTH_JWT_SECRET,
+        mysqlRoot: envMap.MYSQL_ROOT_PASSWORD }
+    };
+    saveState(state);
+    writeJson(path.join(EVIDENCE, 'run-manifest.json'), {
+      ...preflight, startedAt, resolvedRoleImageIds: preplanRoleImageIds,
+      composeProject: PROJECT, ports: PORTS
+    });
+    writeJson(path.join(EVIDENCE, 'stack.json'), {
+      project: PROJECT, ports: PORTS, roleImages, pinnedAppImages: preflight.pinned.services,
+      consumerGroup: `${PROJECT}-leaderboard-record-status-group`, db: 'leaderboard_db',
+      redis: `${PROJECT}-redis`, sharedState: true, projection: true, l1Enabled: false
+    });
+
+    const up = await acceptPhase('up-isolated-stack', async () => {
+      log(`Starting isolated project ${PROJECT} with role-pinned immutable images ...`);
+      await composeUp(state, ['mysql', 'redis', 'nacos', 'rocketmq-namesrv', 'rocketmq-broker', 'postgis']);
+      await until('MySQL schemas and leaderboard tables initialized', async () =>
+        Number(scalar(state, `SELECT COUNT(*) FROM information_schema.tables
+          WHERE table_schema='leaderboard_db' AND table_name IN
+          ('sport_record','leaderboard_contribution','leaderboard_daily_summary',
+           'club_distance_contribution','leaderboard_segment_job','leaderboard_segment_effort');`)) === 6,
+      180_000, 1000);
+      createProjUser(state);
+      runMigrations(state);
+      importRoadNetwork(state);
+      await composeUp(state, ['gateway-service', 'user-service', 'record-service', 'verify-service',
+        'mapmatch-service', 'leaderboard-current', 'leaderboard-rollback']);
+      const [currentReady, rollbackReady] = await Promise.all([
+        waitReadyBasics(state, 'current'), waitReadyBasics(state, 'rollback')
+      ]);
+      for (const entry of trackContainers(state)) {
+        acceptCheck(entry.imageId === preplanRoleImageIds[entry.track], `up:${entry.track}:runtime-image-id`,
+          `${entry.track} runtime image ${entry.imageId} != planned ${preplanRoleImageIds[entry.track]}`, entry);
+        acceptCheck(entry.image === preplanRoleImageIds[entry.track], `up:${entry.track}:config-image-pinned-id`,
+          `${entry.track} Config.Image ${entry.image} is not the exact immutable ID`, entry);
+      }
+      for (const svc of APP_SERVICES) {
+        const raw = docker(['inspect', '-f', '{{.Image}}', `${PROJECT}-${svc}`]).trim();
+        acceptCheck(raw === preflight.pinned.services[svc].imageId, `up:${svc}:pinned-manifest-image`,
+          `${svc} runtime image ${raw} != candidate manifest ${preflight.pinned.services[svc].imageId}`);
+      }
+      await nacosPointer(state, 'rollback');
+      state.upDone = true; saveState(state);
+      writeJson(path.join(EVIDENCE, 'readiness.json'), { currentReady, rollbackReady });
+      return { currentReady, rollbackReady };
+    });
+    if (!up.ok) throw up.error;
+
+    const baseline = await acceptPhase('fixtures-baseline-privacy-delete', async () => {
+      state.users.viewer = await ensureUser(state, 'viewer', 'Acceptance viewer');
+      state.users.a = await ensureUser(state, 'a', 'Acceptance A');
+      state.users.b = await ensureUser(state, 'b', 'Acceptance B');
+      state.users.c = await ensureUser(state, 'c', 'Acceptance C');
+      state.users.d = await ensureUser(state, 'd', 'Acceptance D');
+      state.users.e = await ensureUser(state, 'e', 'Acceptance E');
+      state.users.h = await ensureUser(state, 'h', 'Post Rollback H');
+      await createAcceptClub(state, 'alpha', state.users.a, [state.users.b, state.users.e], 'Acceptance Alpha');
+      await createAcceptClub(state, 'beta', state.users.c, [state.users.d], 'Acceptance Beta');
+      ensureSegmentFixture(state);
+      const a = await submitSegmentRecord(state, state.users.a, 180);
+      const b = await submitSegmentRecord(state, state.users.b, 220);
+      const c = await submitSegmentRecord(state, state.users.c, 260);
+      for (const rec of [a, b, c]) {
+        await waitContributionActive(state, rec.recordId);
+        await waitEffortCount(state, rec.recordId, 1, 1);
+        await waitUserScoreSynced(state, rec.userId);
+      }
+      await waitSharedConverged(state, 'v1-baseline');
+      const v1 = [a.recordId, b.recordId, c.recordId];
+      const v1Board = await gatewaySegmentBoard(state, '', board =>
+        JSON.stringify(idsOf(board)) === JSON.stringify(v1), 'v1 baseline board is [A,B,C]');
+      for (const row of v1Board) acceptCheck(Number(row.segmentVersion) === 1, `baseline:v1:row-${row.recordId}`,
+        'v1 baseline board contains a non-v1 row', row);
+
+      psql(state, `UPDATE segment SET distance_m = distance_m + 0.01 WHERE id=${SEGMENT_ID};`);
+      const bumped = Number(psql(state, `SELECT version FROM segment WHERE id=${SEGMENT_ID};`));
+      assert.equal(bumped, 2, 'segment fixture did not bump to version 2');
+      psql(state, `ALTER TABLE segment DISABLE TRIGGER segment_revision;
+        UPDATE segment SET active_from = clock_timestamp() - INTERVAL '4 minutes' WHERE id=${SEGMENT_ID};
+        ALTER TABLE segment ENABLE TRIGGER segment_revision;
+        UPDATE segment_history SET active_from = '-infinity',
+          active_until = clock_timestamp() - INTERVAL '4 minutes'
+          WHERE segment_id=${SEGMENT_ID} AND version=1;`);
+      // Keep v2 uploads newer than the v2 active_from boundary. The ordinary helper
+      // backdates by elapsed+120s, which would cross that boundary and be classified v1.
+      const d = await submitSegmentRecord(state, state.users.d, 160, 170);
+      const e = await submitSegmentRecord(state, state.users.e, 170, 180);
+      for (const rec of [d, e]) {
+        await waitContributionActive(state, rec.recordId);
+        await waitEffortCount(state, rec.recordId, 2, 1);
+        await waitUserScoreSynced(state, rec.userId);
+      }
+      state.records = { a, b, c, d, e };
+      saveState(state);
+      await waitSharedConverged(state, 'v2-baseline');
+      const v2Board = await gatewaySegmentBoard(state, '', board =>
+        JSON.stringify(idsOf(board)) === JSON.stringify([d.recordId, e.recordId]), 'v2 baseline board is [D,E]');
+      for (const row of v2Board) acceptCheck(Number(row.segmentVersion) === 2, `baseline:v2:row-${row.recordId}`,
+        'v2 baseline board contains a non-v2 row', row);
+      const v1AfterBump = await gatewaySegmentBoard(state, '&version=1', board =>
+        JSON.stringify(idsOf(board)) === JSON.stringify(v1), 'v1 historical board remains [A,B,C] after v2 bump');
+      acceptCheck(v1AfterBump.length === 3, 'baseline:v1-history-preserved', 'v1 history changed on v2 bump');
+      const lifecycle = [];
+      const snapshot = async step => {
+        await waitSharedConverged(state, `lifecycle-${step}`);
+        const data = await captureAcceptState(state, `lifecycle-${step}`);
+        return data.boards.gateway;
+      };
+      lifecycle.push({ step: 'baseline', boards: await snapshot('00-baseline') });
+      const vis = (record, value, user) => callOk(`/record/api/records/${record.recordId}/visibility?visibility=${value}`,
+        { token: user.token, method: 'PATCH' });
+
+      // v1 privacy withdrawal / restoration.
+      await vis(a, 2, state.users.a);
+      await waitContributionState(state, a.recordId, false);
+      await waitEffortCount(state, a.recordId, 1, 0);
+      const v1Private = await snapshot('01-v1-a-private');
+      acceptCheck(JSON.stringify(boardRecordIds(v1Private.segmentV1)) === JSON.stringify([b.recordId, c.recordId]),
+        'privacy:v1:withdraw-a', 'A private should withdraw its v1 effort and promote B', v1Private.segmentV1);
+      await vis(a, 0, state.users.a);
+      await waitContributionState(state, a.recordId, true);
+      await waitEffortCount(state, a.recordId, 1, 1);
+      const v1Restored = await snapshot('02-v1-a-restored');
+      acceptCheck(JSON.stringify(boardRecordIds(v1Restored.segmentV1)) === JSON.stringify(v1),
+        'privacy:v1:restore-a', 'A restored public should return as v1 leader', v1Restored.segmentV1);
+      // Delete best v1 A -> B promoted, C second.
+      await callOk(`/record/api/records/${a.recordId}`, { token: state.users.a.token, method: 'DELETE' });
+      await waitContributionState(state, a.recordId, false);
+      await waitEffortCount(state, a.recordId, 1, 0);
+      const v1Deleted = await snapshot('03-v1-delete-best');
+      acceptCheck(JSON.stringify(boardRecordIds(v1Deleted.segmentV1)) === JSON.stringify([b.recordId, c.recordId]),
+        'delete:v1:runner-up-promotion', 'deleting best A should promote B and keep C second', v1Deleted.segmentV1);
+      const aProjection = queryRowJson(state, `SELECT JSON_OBJECT('id', id, 'status', status) AS x
+        FROM leaderboard_db.sport_record WHERE id=${a.recordId};`);
+      acceptCheck(!aProjection || aProjection.status === null, 'delete:v1:tombstone',
+        'deleted A projection must be a tombstone (status NULL)', aProjection);
+      // v2 privacy withdrawal / restoration and delete-best promotion.
+      await vis(d, 2, state.users.d);
+      await waitContributionState(state, d.recordId, false);
+      await waitEffortCount(state, d.recordId, 2, 0);
+      const v2Private = await snapshot('04-v2-d-private');
+      acceptCheck(JSON.stringify(boardRecordIds(v2Private.segmentDefault)) === JSON.stringify([e.recordId]),
+        'privacy:v2:withdraw-d', 'D private should leave only E on default/v2 board', v2Private.segmentDefault);
+      await vis(d, 0, state.users.d);
+      await waitContributionState(state, d.recordId, true);
+      await waitEffortCount(state, d.recordId, 2, 1);
+      const v2Restored = await snapshot('05-v2-d-restored');
+      acceptCheck(JSON.stringify(boardRecordIds(v2Restored.segmentDefault)) === JSON.stringify([d.recordId, e.recordId]),
+        'privacy:v2:restore-d', 'D restored public should return first on v2', v2Restored.segmentDefault);
+      await callOk(`/record/api/records/${d.recordId}`, { token: state.users.d.token, method: 'DELETE' });
+      await waitContributionState(state, d.recordId, false);
+      await waitEffortCount(state, d.recordId, 2, 0);
+      const v2Deleted = await snapshot('06-v2-delete-best');
+      acceptCheck(JSON.stringify(boardRecordIds(v2Deleted.segmentDefault)) === JSON.stringify([e.recordId]),
+        'delete:v2:runner-up-promotion', 'deleting best D should promote E on default/v2 board', v2Deleted.segmentDefault);
+
+      state.lifecycle = lifecycle.map(row => ({ step: row.step, boards: row.boards }));
+      state.baselineDone = true; saveState(state);
+      writeJson(path.join(EVIDENCE, 'fixtures', 'lifecycle.json'), {
+        records: state.records, clubs: state.clubs, segment: state.segment,
+        steps: lifecycle.map(row => ({ step: row.step,
+          personal: boardRecordIds(row.boards.personal), clubs: row.boards.clubs,
+          segmentDefault: boardRecordIds(row.boards.segmentDefault),
+          segmentV1: boardRecordIds(row.boards.segmentV1), segmentV2: boardRecordIds(row.boards.segmentV2) })),
+        note: 'Lifecycle records are a shared projection fixture. A/D are deleted; B,C remain v1 and E remains v2.'
+      });
+      return { records: state.records, clubs: state.clubs };
+    });
+    if (!baseline.ok) throw baseline.error;
+
+    const expectedBeforeNew = { v1: [state.records.b.recordId, state.records.c.recordId],
+      v2: [state.records.e.recordId], personal: [state.users.b.id, state.users.c.id, state.users.e.id] };
+    const preCutover = await acceptPhase('pre-cutover-boards', async () => {
+      await waitSharedConverged(state, 'pre-cutover');
+      const snapshot = await captureAcceptState(state, 'pre-cutover');
+      checkAcceptBoards(state, snapshot, 'pre-cutover', expectedBeforeNew);
+      const route = await acceptRouteProof(state, 'pre-cutover', 'rollback');
+      const containers = captureAcceptContainers(state, 'pre-cutover');
+      state.preCutoverContainers = containers; saveState(state);
+      return { route, containers };
+    });
+    if (!preCutover.ok) throw preCutover.error;
+    const containerBaseline = state.preCutoverContainers;
+
+    const cutover = await acceptPhase('cutover-to-current', async () => {
+      await nacosPointer(state, 'current');
+      const route = await acceptRouteProof(state, 'post-cutover', 'current');
+      await waitSharedConverged(state, 'post-cutover');
+      const snapshot = await captureAcceptState(state, 'post-cutover');
+      checkAcceptBoards(state, snapshot, 'post-cutover', expectedBeforeNew);
+      const containers = captureAcceptContainers(state, 'post-cutover');
+      checkContainerScope(state, containerBaseline, containers, 'post-cutover');
+      writeJson(path.join(EVIDENCE, 'rollback-scope.json'), {
+        note: 'Only Nacos leaderboard-service pointer changed. All application and infrastructure containers retain Image and StartedAt.',
+        baselineAt: 'pre-cutover', cutover: { route, containers },
+        spinNote: 'cutover is rollback(old)->current(new); rollback is current(new)->rollback(old)'
+      });
+      state.cutover = { route, containers }; saveState(state);
+      return { route };
+    });
+    if (!cutover.ok) throw cutover.error;
+
+    const events = await acceptPhase('events-duplicate-late-legacy', async () => {
+      await waitSharedConverged(state, 'before-events');
+      const dup = await duplicateVersionedEvent(state);
+      const late = await lateVersionedRejection(state);
+      const legacy = await oldFormatRejection(state);
+      state.events = { dup, late, legacy }; saveState(state);
+      return { dup: dup.eventId, late: late.selectedEventId, legacy: legacy.eventId };
+    });
+    if (!events.ok) throw events.error;
+
+    const rollback = await acceptPhase('rollback-only-leaderboard', async () => {
+      await nacosPointer(state, 'rollback');
+      const route = await acceptRouteProof(state, 'post-rollback', 'rollback');
+      await waitSharedConverged(state, 'post-rollback');
+      const snapshot = await captureAcceptState(state, 'post-rollback');
+      checkAcceptBoards(state, snapshot, 'post-rollback', expectedBeforeNew);
+      const containers = captureAcceptContainers(state, 'post-rollback');
+      checkContainerScope(state, containerBaseline, containers, 'post-rollback');
+      const scope = parseJsonFile(path.join(EVIDENCE, 'rollback-scope.json'));
+      scope.rollback = { route, containers };
+      writeJson(path.join(EVIDENCE, 'rollback-scope.json'), scope);
+      state.rollback = { route, containers }; state.rollbackDone = true; saveState(state);
+      return { route };
+    });
+    if (!rollback.ok) throw rollback.error;
+
+    const afterNew = await acceptPhase('post-rollback-new-record-and-privacy', async () => {
+      const h = state.users.h;
+      const beforeBoard = await callOk(gatewayBoardRoute(BOARD_ROUTES.personal), { token: state.users.viewer.token });
+      const beforeScore = Number(beforeBoard.find(row => Number(row.userId) === Number(h.id))?.distance ?? 0);
+      const rh = await submitSegmentRecord(state, h, 150, 160);
+      state.records.h = rh; saveState(state);
+      await waitContributionState(state, rh.recordId, true);
+      await waitEffortCount(state, rh.recordId, 2, 1);
+      await waitUserScoreSynced(state, h.id);
+      await waitSharedConverged(state, 'post-rollback-new-record');
+      const snapshot = await captureAcceptState(state, 'post-rollback-new-record');
+      const expectedAfterNew = { v1: expectedBeforeNew.v1,
+        v2: [rh.recordId, state.records.e.recordId],
+        personal: [state.users.b.id, state.users.c.id, state.users.e.id, state.users.h.id],
+        newH: true };
+      checkAcceptBoards(state, snapshot, 'post-rollback-new-record', expectedAfterNew);
+      const gw = snapshot.boards.gateway;
+      const afterScore = Number(gw.personal.find(row => Number(row.userId) === Number(h.id))?.distance ?? 0);
+      const detail = queryRowJson(state, `SELECT JSON_OBJECT('verifiedDistanceKm', verified_distance_km,
+        'distance', distance, 'version', version, 'status', status) AS x
+        FROM record_db.sport_record WHERE id=${rh.recordId};`);
+      acceptCheck(Math.abs(afterScore - (beforeScore + Number(detail.verifiedDistanceKm ?? detail.distance))) < 1e-6,
+        'post-rollback:new-personal-score-credit', 'new post-rollback record did not add exactly its verified distance', {
+          beforeScore, afterScore, detail, recordId: rh.recordId });
+      acceptCheck(JSON.stringify(boardRecordIds(gw.segmentDefault))[0] !== undefined
+        && JSON.stringify(boardRecordIds(gw.segmentDefault)) === JSON.stringify(expectedAfterNew.v2),
+        'post-rollback:new-record-v2-entry', 'new record H did not enter current v2 board as fastest', gw.segmentDefault);
+      acceptCheck(JSON.stringify(boardRecordIds(gw.segmentV1)) === JSON.stringify(expectedBeforeNew.v1),
+        'post-rollback:v1-history-not-overwritten', 'new v2 record changed v1 historical board',
+        { v1: gw.segmentV1, expected: expectedBeforeNew.v1 });
+      const route = await acceptRouteProof(state, 'post-rollback-new-record', 'rollback');
+      const containers = captureAcceptContainers(state, 'post-rollback-new-record');
+      checkContainerScope(state, containerBaseline, containers, 'post-rollback-new-record');
+      // Exercise privacy once more on the post-rollback write path, on the new record H.
+      await callOk(`/record/api/records/${rh.recordId}/visibility?visibility=2`,
+        { token: h.token, method: 'PATCH' });
+      await waitContributionState(state, rh.recordId, false);
+      await waitEffortCount(state, rh.recordId, 2, 0);
+      await waitSharedConverged(state, 'post-rollback-h-private');
+      const privateBoard = await callOk(gatewayBoardRoute(BOARD_ROUTES.segmentDefault), { token: state.users.viewer.token });
+      acceptCheck(JSON.stringify(boardRecordIds(privateBoard)) === JSON.stringify([state.records.e.recordId]),
+        'post-rollback:privacy-withdraw-new-record', 'private H did not leave current v2 board', privateBoard);
+      await callOk(`/record/api/records/${rh.recordId}/visibility?visibility=0`,
+        { token: h.token, method: 'PATCH' });
+      await waitContributionState(state, rh.recordId, true);
+      await waitEffortCount(state, rh.recordId, 2, 1);
+      await waitSharedConverged(state, 'post-rollback-h-restored');
+      const restoredBoard = await callOk(gatewayBoardRoute(BOARD_ROUTES.segmentDefault), { token: state.users.viewer.token });
+      acceptCheck(JSON.stringify(boardRecordIds(restoredBoard)) === JSON.stringify(expectedAfterNew.v2),
+        'post-rollback:privacy-restore-new-record', 'restored H did not return to current v2 board as fastest', restoredBoard);
+      const finalSnapshot = await captureAcceptState(state, 'final');
+      checkAcceptBoards(state, finalSnapshot, 'final', expectedAfterNew);
+      const ev = { at: new Date().toISOString(), record: rh, detail, beforeScore, afterScore,
+        route, boardsAfterNew: gw, privateBoardIds: boardRecordIds(privateBoard),
+        restoredBoardIds: boardRecordIds(restoredBoard),
+        source: queryRowJson(state, `SELECT JSON_OBJECT('id', id, 'version', version, 'status', status,
+          'visibility', visibility, 'verifiedDistanceKm', verified_distance_km) AS x
+          FROM record_db.sport_record WHERE id=${rh.recordId};`),
+        contribution: contributionStateFull(state, rh.recordId) };
+      writeJson(path.join(EVIDENCE, 'post-rollback-new-record.json'), ev);
+      return ev;
+    });
+    if (!afterNew.ok) throw afterNew.error;
+  } catch (error) {
+    fatal = error;
+    if (!ACCEPT_FAILURES.some(item => item.message.includes(error.message))) {
+      acceptFail('pipeline:stopped', error.message, error.stack?.split('\n').slice(0, 8));
+    }
+    log(`Acceptance stopped: ${error.message}`);
+  } finally {
+    if (process.env.LB_ROLL_ACCEPT_KEEP === '1') {
+      log(`LB_ROLL_ACCEPT_KEEP=1: leaving ${PROJECT} running; run accept-down when finished.`);
+    } else {
+      try {
+        if (state && existsSync(COMPOSE_FILE)) {
+          dockerInherit(['compose', '-p', PROJECT, '-f', COMPOSE_FILE, 'down', '-v', '--remove-orphans']);
+        }
+        rmSync(STATE_FILE, { force: true });
+      } catch (cleanupError) { log(`cleanup failed: ${cleanupError.message}`); }
+    }
+    writeAcceptResult(state, startedAt, fatal);
+  }
+  if (ACCEPT_FAILURES.length || fatal) process.exitCode = 1;
+}
+
 async function commandDown() {
   const state = loadState();
   if (existsSync(COMPOSE_FILE)) {
@@ -1395,10 +2512,11 @@ const command = process.argv[2] || 'help';
 const commands = {
   plan: commandPlan, up: commandUp, baseline: commandBaseline, rollback: commandRollback,
   interrupt: commandInterrupt, duplicate: commandDuplicate, 'dual-write': commandDualWrite,
-  backlog: commandBacklog, down: commandDown
+  backlog: commandBacklog, down: commandDown,
+  'accept-plan': commandAcceptPlan, 'accept-run': commandAcceptRun, 'accept-down': commandAcceptDown
 };
 if (command === 'help' || !commands[command]) {
-  console.log('Usage: node scripts/leaderboard/rollback-path.mjs <plan|up|baseline|rollback|interrupt|duplicate|dual-write|backlog|down>');
+  console.log('Usage: node scripts/leaderboard/rollback-path.mjs <plan|up|baseline|rollback|interrupt|duplicate|dual-write|backlog|down|accept-plan|accept-run|accept-down>');
   process.exit(command === 'help' ? 0 : 1);
 }
 mkdirSync(EVIDENCE, { recursive: true });

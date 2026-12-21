@@ -130,6 +130,27 @@ class LeaderboardServiceTest {
     }
 
     @Test
+    void projectRecordStatus_privatePassedRecord_reversesInsteadOfCrediting() {
+        SportRecordSnapshot current = record(RecordStatus.PASSED, "42.50");
+        current.setVersion(2);
+        current.setVisibility(2);
+        LeaderboardContribution anchor = anchor(100L, "42.50");
+        when(sportRecordMapper.selectById(1L)).thenReturn(current);
+        when(contributionMapper.selectById(1L)).thenReturn(anchor);
+        when(contributionMapper.reverseIfIneligible(1L, ContributionStatus.ACTIVE.getCode(),
+                ContributionStatus.ROLLED_BACK.getCode(), RecordStatus.PASSED.getCode(),
+                RecordStatus.RE_PASSED.getCode())).thenReturn(1);
+
+        service.projectRecordStatus(1L, 2);
+
+        verify(contributionMapper).reverseIfIneligible(1L, ContributionStatus.ACTIVE.getCode(),
+                ContributionStatus.ROLLED_BACK.getCode(), RecordStatus.PASSED.getCode(),
+                RecordStatus.RE_PASSED.getCode());
+        verify(contributionMapper, never()).insertIgnore(anyLong(), anyLong(), any(), anyInt());
+        verify(zSetOps).incrementScore(LeaderboardService.OVERALL_ZSET_KEY, "100", -42.5d);
+    }
+
+    @Test
     void projectRecordStatus_appliesCurrentEligibilityEvenForAnOlderEvent() {
         SportRecordSnapshot current = record(RecordStatus.RE_PASSED, "42.50");
         current.setVersion(4);
@@ -720,6 +741,7 @@ class LeaderboardServiceTest {
         r.setId(1L);
         r.setUserId(100L);
         r.setStatus(status.getCode());
+        r.setVisibility(0);
         r.setDistance(distance == null ? null : new BigDecimal(distance));
         return r;
     }
@@ -756,6 +778,7 @@ class LeaderboardServiceTest {
         r.setId(1L);
         r.setUserId(100L);
         r.setStatus(null);
+        r.setVisibility(0);
         r.setDistance(new BigDecimal("42.50"));
         when(sportRecordMapper.selectById(1L)).thenReturn(r);
         service.applyVerified(1L);

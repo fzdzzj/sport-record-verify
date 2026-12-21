@@ -18,7 +18,7 @@ WHERE s.status IS NOT NULL AND (
 SELECT COUNT(*) AS contribution_mismatch
 FROM record_db.sport_record s
 LEFT JOIN leaderboard_db.leaderboard_contribution c ON c.record_id = s.id
-WHERE s.status IN (2, 5) AND COALESCE(s.verified_distance_km, s.distance, 0) > 0
+WHERE s.status IN (2, 5) AND s.visibility = 0 AND COALESCE(s.verified_distance_km, s.distance, 0) > 0
   AND (c.record_id IS NULL OR c.status <> 0 OR c.user_id <> s.user_id
        OR c.distance <> COALESCE(s.verified_distance_km, s.distance));
 
@@ -27,7 +27,7 @@ SELECT COUNT(*) AS ineligible_active
 FROM leaderboard_db.leaderboard_contribution c
 LEFT JOIN leaderboard_db.sport_record r ON r.id = c.record_id
 WHERE c.status = 0 AND (
-  r.id IS NULL OR r.status IS NULL OR r.status NOT IN (2, 5)
+  r.id IS NULL OR r.status IS NULL OR r.status NOT IN (2, 5) OR COALESCE(r.visibility, -1) <> 0
   OR COALESCE(r.verified_distance_km, r.distance, 0) <= 0
 );
 
