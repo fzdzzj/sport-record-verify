@@ -192,7 +192,7 @@ public class GoalService {
      */
     private List<SportRecord> queryPeriodRecords(Long userId, LocalDateTime start, LocalDateTime end) {
         return sportRecordMapper.selectList(new LambdaQueryWrapper<SportRecord>()
-                .select(SportRecord::getDistance, SportRecord::getCreatedAt)
+                .select(SportRecord::getDistance, SportRecord::getVerifiedDistanceKm)
                 .eq(SportRecord::getUserId, userId)
                 .in(SportRecord::getStatus, List.of(RecordStatus.PASSED.getCode(), RecordStatus.RE_PASSED.getCode()))
                 .apply("COALESCE(start_time, created_at) >= {0}", start)
@@ -202,7 +202,7 @@ public class GoalService {
     private BigDecimal calculateAchieved(List<SportRecord> records, Integer metric) {
         if (metric == 0) {
             return records.stream()
-                    .map(SportRecord::getDistance)
+                    .map(SportRecord::verifiedOrSubmittedDistanceKm)
                     .filter(Objects::nonNull)
                     .reduce(BigDecimal.ZERO, BigDecimal::add)
                     .setScale(2, RoundingMode.HALF_UP);

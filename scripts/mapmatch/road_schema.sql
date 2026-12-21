@@ -22,7 +22,6 @@ CREATE TABLE IF NOT EXISTS road_edge (
 -- 无索引则每次匹配对全表两两求距，索引后按 R-Tree 包围盒剪枝，单点查询毫秒级
 CREATE INDEX IF NOT EXISTS idx_road_edge_geom ON road_edge USING GIST (geom);
 
-COMMENT ON TABLE  road_edge              IS 'OSM 路网道路边表（真实 OSM 单城市切片导入，非手工假数据）';
 COMMENT ON COLUMN road_edge.road_level   IS '道路等级：1=高速/快速 2=主干 3=次干 4=支路/居住 5=步行/骑行';
 COMMENT ON COLUMN road_edge.geom         IS '道路折线 LINESTRING(WGS84)，匹配时 ST_DWithin 走 GIST 索引预筛候选边';
 
@@ -44,6 +43,45 @@ CREATE TABLE IF NOT EXISTS segment (
 -- GIST 空间索引：粗筛 ST_DWithin(geom, 轨迹外接矩形, 半径) 的性能前提（语义同 idx_road_edge_geom，
 -- R-Tree 包围盒剪枝把全表赛段裁到候选集，精匹放 Java 侧）
 CREATE INDEX IF NOT EXISTS idx_segment_geom ON segment USING GIST (geom);
+
+BEGIN;
+
+ALTER TABLE segment ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE segment ADD COLUMN IF NOT EXISTS active_from TIMESTAMPTZ NOT NULL DEFAULT '-infinity';
+
+CREATE TABLE IF NOT EXISTS segment_history (
+    segment_id BIGINT NOT NULL REFERENCES segment(id) ON DELETE CASCADE,
+    version BIGINT NOT NULL,
+    name VARCHAR(128) NOT NULL,
+    sport_type SMALLINT NOT NULL,
+    distance_m DOUBLE PRECISION NOT NULL,
+    geom GEOMETRY(LINESTRING, 4326) NOT NULL,
+    active_from TIMESTAMPTZ NOT NULL,
+    active_until TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (segment_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_segment_history_geom ON segment_history USING GIST (geom);
+
+CREATE OR REPLACE FUNCTION bump_segment_version() RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.geom IS DISTINCT FROM OLD.geom OR NEW.distance_m IS DISTINCT FROM OLD.distance_m
+        OR NEW.sport_type IS DISTINCT FROM OLD.sport_type THEN
+        NEW.version := OLD.version + 1;
+        NEW.active_from := GREATEST(clock_timestamp(), OLD.active_from + INTERVAL '1 microsecond');
+        INSERT INTO segment_history (segment_id, version, name, sport_type, distance_m, geom, active_from, active_until)
+        VALUES (OLD.id, OLD.version, OLD.name, OLD.sport_type, OLD.distance_m, OLD.geom, OLD.active_from, NEW.active_from);
+    ELSE
+        NEW.version := OLD.version;
+        NEW.active_from := OLD.active_from;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS segment_revision ON segment;
+CREATE TRIGGER segment_revision BEFORE UPDATE ON segment FOR EACH ROW EXECUTE FUNCTION bump_segment_version();
+
+COMMIT;
 
 COMMENT ON TABLE  segment              IS '挑战赛段表（TASK-272 KOM 赛段刷榜）：LINESTRING 折线 + 标称长度';
 COMMENT ON COLUMN segment.sport_type   IS '运动类型：1=RUNNING 2=CYCLING';

@@ -36,14 +36,23 @@ public class TrackPreprocessor {
      * @param vDrift    漂移速度阈值（默认 20 m/s，Nacos verify.rules.v-drift 可配）
      */
     public PreprocessResult preprocess(List<TrackPointDTO> dtoPoints, double vDrift) {
+        return preprocess(dtoPoints, vDrift, 30);
+    }
+
+    public PreprocessResult preprocess(List<TrackPointDTO> dtoPoints, double vDrift, int maxSampleGapSeconds) {
         List<Point> original = new ArrayList<>(dtoPoints.size());
         List<Point> valid = new ArrayList<>(dtoPoints.size());
         Point lastValid = null;
         int driftRemoved = 0;
+        double validDistanceMeters = 0;
+        long coveredMillis = 0;
+        long firstSample = Long.MAX_VALUE;
+        long lastSample = 0;
+        long maxGapMillis = Math.max(1, maxSampleGapSeconds) * 1000L;
 
         for (TrackPointDTO p : dtoPoints) {
             // 无效点（坐标/时间缺失）直接按漂移剔除，避免脏数据进入规则链
-            if (p.getLat() == null || p.getLng() == null || p.getTs() == null) {
+            if (p == null || p.getLat() == null || p.getLng() == null || p.getTs() == null || p.getTs() < 0) {
                 original.add(new Point(0, 0, 0, 0, 0, 0)); // 占位（不参与审计统计细节）
                 driftRemoved++;
                 continue;
@@ -52,6 +61,8 @@ public class TrackPreprocessor {
                     p.getSeq() == null ? valid.size() + driftRemoved + 1 : p.getSeq(),
                     p.getLat().doubleValue(), p.getLng().doubleValue(), p.getTs(), 0, 0);
             original.add(point);
+            firstSample = Math.min(firstSample, point.getTs());
+            lastSample = Math.max(lastSample, point.getTs());
 
             if (lastValid == null) {
                 // 首点无前序，必然保留为有效点
@@ -60,7 +71,8 @@ public class TrackPreprocessor {
                 continue;
             }
             // 与上一有效点计算瞬时速度与时间差（规范「逐点计算瞬时速度」）
-            double dt = (point.getTs() - lastValid.getTs()) / 1000.0;
+            long gapMillis = point.getTs() - lastValid.getTs();
+            double dt = gapMillis / 1000.0;
             double dist = GeoUtils.distance(lastValid.getLat(), lastValid.getLng(),
                     point.getLat(), point.getLng());
             double speed = dt > 0 ? dist / dt : Double.MAX_VALUE;
@@ -68,10 +80,14 @@ public class TrackPreprocessor {
             point.setSpeed(speed);
 
             // 漂移判定：Δt < 0.1s（重复上报）或 v > V_DRIFT（GPS 跳变）
-            if (dt < MIN_DT_SECONDS || speed > vDrift) {
+            if (dt < MIN_DT_SECONDS || !Double.isFinite(speed) || speed > vDrift) {
                 driftRemoved++;
                 // 漂移点不更新 lastValid：后续点继续与「上一有效点」比较
                 continue;
+            }
+            if (gapMillis <= maxGapMillis) {
+                validDistanceMeters += dist;
+                coveredMillis += gapMillis;
             }
             valid.add(point);
             lastValid = point;
@@ -80,6 +96,9 @@ public class TrackPreprocessor {
         PreprocessResult result = new PreprocessResult();
         result.setOriginalPoints(original);
         result.setValidPoints(valid);
+        result.setValidDistanceMeters(validDistanceMeters);
+        result.setCoveredDurationMillis(coveredMillis);
+        result.setSampleSpanMillis(firstSample == Long.MAX_VALUE ? 0 : lastSample - firstSample);
         result.setPointsTotal(original.size());
         result.setDriftRemoved(driftRemoved);
         result.setDriftRatio(original.isEmpty() ? 0 : (double) driftRemoved / original.size());

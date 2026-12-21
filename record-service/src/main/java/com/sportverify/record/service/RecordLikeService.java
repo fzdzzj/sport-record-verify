@@ -66,6 +66,9 @@ import java.util.function.Consumer;
 @Service
 public class RecordLikeService {
 
+    @Value("${record.like.durable-writes:true}")
+    private boolean durableWrites;
+
     private final SportRecordMapper sportRecordMapper;
     private final RecordLikeMapper recordLikeMapper;
     private final StringRedisTemplate stringRedisTemplate;
@@ -233,6 +236,9 @@ public class RecordLikeService {
      * Spring 事务管不了 Redis。DB 落库由 flush 批量完成，禁止在此开启覆盖 Redis+DB 的本地事务。</p>
      */
     public LikeDTO like(Long recordId, Long userId) {
+        if (durableWrites) {
+            return mutateDurable(recordId, userId, true);
+        }
         if (userId == null) {
             throw new IllegalArgumentException("userId 不能为空");
         }
@@ -277,6 +283,9 @@ public class RecordLikeService {
      * <p>无本地事务（ADR-0009）：同 {@link #like}，仅 Redis 热写 + pending；DB 删除由 flush 事务批处理。</p>
      */
     public LikeDTO unlike(Long recordId, Long userId) {
+        if (durableWrites) {
+            return mutateDurable(recordId, userId, false);
+        }
         if (userId == null) {
             throw new IllegalArgumentException("userId 不能为空");
         }
@@ -299,6 +308,47 @@ public class RecordLikeService {
         return LikeDTO.of(recordId, count, false);
     }
 
+    private LikeDTO mutateDurable(Long recordId, Long userId, boolean add) {
+        if (userId == null) {
+            throw new IllegalArgumentException("userId 不能为空");
+        }
+        SportRecord snapshot = requireRecord(recordId);
+        sportRecordService.assertCanView(snapshot, userId);
+        LikeMutation mutation = new TransactionTemplate(transactionManager).execute(tx -> {
+            SportRecord current = sportRecordMapper.selectByIdForUpdate(recordId);
+            if (current == null) {
+                throw new BizException(ResultCode.RECORD_NOT_FOUND);
+            }
+            if (!Objects.equals(snapshot.getVisibility(), current.getVisibility())) {
+                throw new BizException(ResultCode.RECORD_STATUS_INVALID, "记录可见性已变更，请重试");
+            }
+            if (add && !isLikeable(current.getStatus())) {
+                throw new BizException(ResultCode.RECORD_NOT_PASSED, "记录未通过校验，不可点赞");
+            }
+            int rows = add ? recordLikeMapper.insertIgnore(recordId, userId, LocalDateTime.now())
+                    : recordLikeMapper.deletePair(recordId, userId);
+            long count = recordLikeMapper.countByRecordId(recordId);
+            return new LikeMutation(rows == 1, current.getUserId(), count);
+        });
+        if (mutation.changed()) {
+            cleanupCache(recordId);
+            if (add && likeEventProducer != null && !Objects.equals(userId, mutation.ownerId())) {
+                likeEventProducer.publishLiked(recordId, userId, mutation.ownerId());
+            }
+        }
+        return LikeDTO.of(recordId, mutation.count(), add);
+    }
+
+    private record LikeMutation(boolean changed, Long ownerId, long count) { }
+
+    private List<LikeDTO> readPersistedLikes(List<Long> ids, Long userId) {
+        Map<Long, LikeDTO> byRecord = new LinkedHashMap<>();
+        for (LikeDTO row : recordLikeMapper.countAndMembership(ids, userId)) {
+            byRecord.put(row.getRecordId(), row);
+        }
+        return ids.stream().map(id -> byRecord.getOrDefault(id, LikeDTO.of(id, 0L, false))).toList();
+    }
+
     // ==================== 计数查询（读热写冷） ====================
 
     /**
@@ -310,6 +360,9 @@ public class RecordLikeService {
         SportRecord record = requireRecord(recordId);
         // 读取面授权（TASK-221）：与点赞/取消同矩阵——PRIVATE 非归属人 403、FRIENDS 需互为好友、PUBLIC 放行。
         sportRecordService.assertCanView(record, userId);
+        if (durableWrites) {
+            return readPersistedLikes(List.of(recordId), userId).getFirst();
+        }
         boolean liked = Boolean.TRUE.equals(
                 stringRedisTemplate.opsForSet().isMember(usersKey(recordId), String.valueOf(userId)));
         long count = readCount(recordId);
@@ -381,6 +434,9 @@ public class RecordLikeService {
         if (authorized.isEmpty()) {
             return Collections.emptyList();
         }
+        if (durableWrites) {
+            return readPersistedLikes(authorized.stream().map(SportRecord::getId).toList(), userId);
+        }
 
         // Redis Pipeline 单次往返：逐记录发 1 个 GET(count) +（userId 非空时）1 个 SISMEMBER(liked)
         List<Object> pipelined = stringRedisTemplate.executePipelined(
@@ -439,6 +495,9 @@ public class RecordLikeService {
      */
     @Scheduled(fixedDelay = FLUSH_FIXED_DELAY_MS, initialDelay = FLUSH_INITIAL_DELAY_MS)
     void flushPendingLikes() {
+        if (durableWrites) {
+            return;
+        }
         TraceIds.put(TraceIds.newId());
         try {
             RLock lock = redissonClient.getLock(FLUSH_LOCK_KEY);

@@ -78,10 +78,10 @@ export async function installRouteMocks(page: Page, ctx: ApiCtx, stores: Stores)
   await page.route('**/user/api/**', (route) => handleUser(route, ctx, stores))
   // TASK-272：赛段请求面（mapmatch 赛段列表/匹配 + leaderboard 赛段榜）由 route-mock 承接，
   // 命中分支即无真实网络；未映射分支仍记入 ctx.unmocked 断言兜底（见 handleMapmatch 等）
-  await page.route('**/mapmatch/segments*', (route) => handleMapmatch(route, ctx))
+  await page.route(/\/mapmatch\/segments(?:\/match)?(?:\?.*)?$/, (route) => handleMapmatch(route, ctx))
   // TASK-274：轨迹纠偏对比请求面由 route-mock 承接（命中分支即无真实网络）
   await page.route('**/mapmatch/match/compare*', (route) => handleMapmatch(route, ctx))
-  await page.route('**/leaderboard/api/leaderboard/segments*', (route) => handleLeaderboardSegments(route, ctx))
+  await page.route('**/leaderboard/api/leaderboard/segments/**', (route) => handleLeaderboardSegments(route, ctx))
   // TASK-275：跑团团队里程榜请求面由 route-mock 承接（命中分支即无真实网络）
   await page.route('**/leaderboard/api/leaderboard/clubs*', (route) => handleLeaderboardClubs(route, ctx))
   // TASK-276：跑团成员贡献明细（clubs/{id}/contributions）单独承接——通配 clubs* 的 * 不跨路径分隔符，
@@ -112,7 +112,7 @@ const SEGMENT_FIXTURES = [
   { id: 2, name: '陆家嘴滨江 2.0km 挑战段', sportType: 2, distanceMeters: 2014.1, createdAt: null },
 ]
 
-/** 赛段匹配夹具：命中预置赛段一，isPr/isKom 为 null（上报后由 leaderboard 回填） */
+/** 赛段匹配预览夹具。 */
 const SEGMENT_MATCH_FIXTURES = [
   {
     segmentId: 1,
@@ -123,15 +123,13 @@ const SEGMENT_MATCH_FIXTURES = [
     startTime: 1700000000000,
     endTime: 1700000480000,
     avgSpeed: 2.49,
-    isPr: null,
-    isKom: null,
   },
 ]
 
-/** 赛段 KOM 榜夹具：耗时升序，rank 1 即擂主（KOM 👑） */
+/** 历史上报的耗时按升序排列。 */
 const SEGMENT_BOARD_FIXTURES = [
-  { rank: 1, userId: 100, nickname: '演示用户', elapsedSeconds: 480, recordId: 9001, paceFormatted: "6'41\"" },
-  { rank: 2, userId: 101, nickname: '跑友甲', elapsedSeconds: 510, recordId: 9002, paceFormatted: "7'07\"" },
+  { rank: 1, userId: 100, nickname: '演示用户', elapsedSeconds: 480, recordId: 0, paceFormatted: '-' },
+  { rank: 2, userId: 101, nickname: '跑友甲', elapsedSeconds: 510, recordId: 0, paceFormatted: '-' },
 ]
 
 /** 公里分段切片夹具（TASK-273）：3.5km 四段（300/360/330s + 500m 余程 200s），最快第 1 公里、最慢第 2 公里 */
@@ -174,7 +172,7 @@ const TRACK_COMPARE_FIXTURE = {
   totalPoints: 10,
 }
 
-/** 每周运动智能周报夹具（TASK-274）：周一至周日，环比 +15.2%、出勤 3/7、击败 62% */
+/** 周报响应兼容旧字段，页面只显示个人运动指标。 */
 const WEEKLY_DIGEST_FIXTURE = {
   userId: 100,
   nickname: '演示用户',
@@ -241,7 +239,7 @@ async function handleMapmatch(route: Route, ctx: ApiCtx): Promise<void> {
   route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ code: 9999, message: 'mock unmapped: ' + p }) })
 }
 
-/** 赛段 KOM 榜 mock（TASK-272）：GET /leaderboard/api/leaderboard/segments/{id} + POST effort 回执 */
+/** 历史上报只读查询。 */
 async function handleLeaderboardSegments(route: Route, ctx: ApiCtx): Promise<void> {
   const req = route.request()
   const p = new URL(req.url()).pathname
@@ -249,22 +247,6 @@ async function handleLeaderboardSegments(route: Route, ctx: ApiCtx): Promise<voi
   const board = p.match(/^\/leaderboard\/api\/leaderboard\/segments\/(\d+)$/)
   if (board && method === 'GET') {
     route.fulfill(ok(SEGMENT_BOARD_FIXTURES))
-    return
-  }
-  const effort = p.match(/^\/leaderboard\/api\/leaderboard\/segments\/(\d+)\/effort$/)
-  if (effort && method === 'POST') {
-    const body = (req.postDataJSON() || {}) as Record<string, unknown>
-    route.fulfill(
-      ok({
-        segmentId: Number(effort[1]),
-        segmentName: null,
-        recordId: body.recordId ?? null,
-        userId: 100,
-        elapsedSeconds: body.elapsedSeconds ?? null,
-        isPr: true,
-        isKom: true,
-      }),
-    )
     return
   }
   ctx.unmocked.push(`${method} ${p}`)

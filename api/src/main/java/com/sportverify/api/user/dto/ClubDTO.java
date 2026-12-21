@@ -28,11 +28,14 @@ public class ClubDTO implements Serializable {
     /** 团徽 URL */
     private String badgeUrl;
 
-    /** 团长用户ID */
+    /** 创建者用户 ID，移交团长后仍保留。 */
     private Long creatorId;
 
-    /** 团长昵称（经 user-service 回表补齐） */
+    /** 创建者昵称（经 user-service 回表补齐） */
     private String creatorNickname;
+
+    /** 我的跑团接口返回调用者在团内的实际角色。 */
+    private String memberRole;
 
     /** 成员数（含团长，创建即 1） */
     private Integer memberCount;

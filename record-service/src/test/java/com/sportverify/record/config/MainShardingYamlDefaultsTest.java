@@ -65,6 +65,13 @@ class MainShardingYamlDefaultsTest {
                         + "实得：" + extractLine(yaml, "dataSourceClassName"));
     }
 
+    @Test
+    void leaderboardSourceRoutesClubContributionAsSingleTable() throws IOException {
+        String yaml = readMainShardingYaml();
+        assertTrue(Pattern.compile("(?m)^\\s*- ds0\\.club_distance_contribution\\s*$").matcher(yaml).find(),
+                "榜单记录快照通过 ShardingSphere 查询跑团贡献，必须登记此单表");
+    }
+
     private String extractLine(String yaml, String keyword) {
         return java.util.Arrays.stream(yaml.split("\r?\n"))
                 .filter(line -> line.contains(keyword))

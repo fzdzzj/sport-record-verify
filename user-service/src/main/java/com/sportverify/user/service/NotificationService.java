@@ -79,6 +79,11 @@ public class NotificationService {
      */
     public boolean createNotification(Long userId, String type, Long sourceId,
                                       String title, String content, String dedupKey) {
+        return createNotification(userId, type, sourceId, title, content, dedupKey, LocalDateTime.now());
+    }
+
+    public boolean createNotification(Long userId, String type, Long sourceId,
+                                      String title, String content, String dedupKey, LocalDateTime occurredAt) {
         if (notificationPreferenceService != null && !notificationPreferenceService.isNotificationEnabled(userId, type)) {
             log.info("用户通知偏好已关闭该类型，跳过落库与推送：userId={}, type={}", userId, type);
             return false;
@@ -92,7 +97,7 @@ public class NotificationService {
         n.setContent(content);
         n.setIsRead(0);
         n.setDedupKey(dedupKey);
-        n.setCreatedAt(LocalDateTime.now());
+        n.setCreatedAt(occurredAt == null ? LocalDateTime.now() : occurredAt);
         int rows = notificationMapper.insertIgnore(n);
         if (rows > 0) {
             publishPush(new NotificationPushMessage(userId, type, sourceId, content, n.getCreatedAt()));
@@ -113,7 +118,7 @@ public class NotificationService {
     }
 
     /**
-     * 分页通知列表（仅收件人本人，id 倒序）。
+     * 分页通知列表（仅收件人本人，以业务发生时间及 ID 倒序）。
      *
      * <p>分页边界（TASK-261 R2b，G4）：沿服务层双钳制范式（record-service pageMyRecords
      * 先例）——page 下限 1、size 夹 [1,500]（{@link #MAX_NOTIFICATION_PAGE_SIZE}），
@@ -130,6 +135,7 @@ public class NotificationService {
                 new Page<>(safePage, safeSize),
                 new LambdaQueryWrapper<Notification>()
                         .eq(Notification::getUserId, userId)
+                        .orderByDesc(Notification::getCreatedAt)
                         .orderByDesc(Notification::getId));
         List<NotificationView> records = result.getRecords().stream().map(this::toView).toList();
         return new PageResult<>(result.getCurrent(), result.getSize(), result.getTotal(), records);

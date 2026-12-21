@@ -1,6 +1,7 @@
 package com.sportverify.record.controller;
 
 import com.sportverify.api.record.dto.LikeDTO;
+import com.sportverify.api.record.dto.LeaderboardRecordSource;
 import com.sportverify.api.record.dto.LikeRequestDTO;
 import com.sportverify.api.record.dto.RecordWithPointsDTO;
 import com.sportverify.api.record.dto.SportRecordDTO;
@@ -8,6 +9,7 @@ import com.sportverify.api.record.dto.StatusCallbackDTO;
 import com.sportverify.common.result.Result;
 import com.sportverify.record.service.RecordLikeService;
 import com.sportverify.record.service.SportRecordService;
+import com.sportverify.record.mapper.SportRecordMapper;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -18,6 +20,8 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+
+import java.util.List;
 
 /**
  * record-api Feign 契约实现（接口与实现分离，规范「服务间 Feign 契约」）。
@@ -35,10 +39,24 @@ public class InternalRecordController {
     private final SportRecordService sportRecordService;
     private final RecordLikeService recordLikeService;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private SportRecordMapper sportRecordMapper;
+
     /** 记录详情（含乐观锁版本，供回调携带） */
     @GetMapping("/records/{recordId}")
     public Result<SportRecordDTO> getRecord(@PathVariable("recordId") Long recordId) {
         return Result.success(sportRecordService.getDto(recordId));
+    }
+
+    @GetMapping("/leaderboard-sources/{recordId}")
+    public Result<LeaderboardRecordSource> leaderboardSource(@PathVariable("recordId") long recordId) {
+        return Result.success(sportRecordMapper.leaderboardSource(recordId));
+    }
+
+    @GetMapping("/leaderboard-sources")
+    public Result<List<Long>> leaderboardSourceIds(@RequestParam("afterId") long afterId,
+            @RequestParam("limit") int limit) {
+        return Result.success(sportRecordMapper.leaderboardSourceIds(Math.max(0, afterId), Math.clamp(limit, 1, 200)));
     }
 
     /** 记录详情与轨迹点列表聚合（供 verify 校验判定单次拉取） */
@@ -51,6 +69,9 @@ public class InternalRecordController {
     @PostMapping("/records/{recordId}/status-callback")
     public Result<Void> statusCallback(@PathVariable("recordId") Long recordId,
                                        @Valid @RequestBody StatusCallbackDTO dto) {
+        if (!recordId.equals(dto.getRecordId())) {
+            throw new IllegalArgumentException("路径与请求体的记录 ID 必须一致");
+        }
         sportRecordService.statusCallback(dto);
         return Result.success();
     }

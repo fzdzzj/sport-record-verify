@@ -51,15 +51,14 @@ jobs:
       - name: Build and test
         run: bash scripts/verify/mvn-verify.sh --mode=online verify
 
-      # compose 的 6 个服务都声明 env_file: [.env]，而 .env 按约定不入库：CI 里没有它，
-      # config 与 build 会在解析阶段直接报 "env file ... not found"。这里放一份占位值
-      # （只为让编排可解析、镜像可构建，不用于起真服务）。本地开发仍必须自备 .env。
-      # TASK-251 R3：compose 的 INTERNAL_API_TOKEN 改为必填插值（`:?`），而 env.example 不在本课题
-      # 白名单内（scripts/verify/** 零触碰），故在本步补一行占位值，使 config/build 不因缺变量红。
-      - name: Provision placeholder env for compose checks
+      # CI 使用临时环境文件解析编排、构建镜像并启动一次性验收栈。
+      - name: Provision Compose smoke environment
         run: |
           cp scripts/verify/env.example .env
           echo "INTERNAL_API_TOKEN=SvLocal-Internal-0000000000000000-ChangeMe" >> .env
+          echo 'APP_AUTH_ENABLED=true' >> .env
+          echo 'JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=2 -Xms48m -Xmx384m -XX:MaxDirectMemorySize=128m' >> .env
+          printf 'JWT_SECRET=%s\n' "$(openssl rand -hex 36)" >> .env
 
       # 交付面判别式之一：两份编排文件组合不可解析即门槛失败。
       # 注意：本命令必须在无 .env 的树上验证，只在有 .env 的开发机上跑过一次不算证据。
@@ -72,6 +71,53 @@ jobs:
       # 或模块结构漂移，这一步即红。
       - name: Build all service images (6/6)
         run: docker compose -f docker-compose.yml -f docker-compose.services.yml build gateway-service user-service record-service verify-service leaderboard-service mapmatch-service
+
+      - name: Set up Node 22 for workflow smoke
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Smoke authenticated record workflow with RocketMQ and PostGIS
+        timeout-minutes: 15
+        run: |
+          compose=(docker compose -f docker-compose.yml -f docker-compose.services.yml)
+          on_exit() {
+            local status=$?
+            if (( status != 0 )); then
+              "${compose[@]}" logs --no-color --tail 100 || true
+            fi
+            "${compose[@]}" down --timeout 10
+          }
+          trap on_exit EXIT
+          bash scripts/smoke/smoke-rocketmq-compose.sh
+          "${compose[@]}" up -d --wait --wait-timeout 180 mysql
+          mysql_container="$("${compose[@]}" ps -q mysql)"
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          "${compose[@]}" exec -T mysql sh -c 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysql -uroot' <<SQL
+          CREATE USER 'leaderboard_smoke'@'%' IDENTIFIED BY '$password';
+          GRANT SELECT, INSERT, UPDATE, DELETE ON leaderboard_db.* TO 'leaderboard_smoke'@'%';
+          SQL
+          {
+            echo 'LEADERBOARD_PROJECTION_ENABLED=true'
+            echo 'LEADERBOARD_MYSQL_SCHEMA=leaderboard_db'
+            echo 'LEADERBOARD_MYSQL_USER=leaderboard_smoke'
+            printf 'LEADERBOARD_MYSQL_PASSWORD=%s\n' "$password"
+          } >> .env
+          "${compose[@]}" up -d --no-build --wait --wait-timeout 300 \
+            gateway-service user-service record-service verify-service leaderboard-service mapmatch-service
+          # 端口就绪后等待网关发现用户服务，再从 HTTP 层验证登录查询访问真实数据库。
+          for attempt in {1..20}; do
+            if bash scripts/smoke/smoke-schema.sh; then
+              SMOKE_ADVANCED=true \
+              SMOKE_MYSQL_CONTAINER="$mysql_container" \
+              SMOKE_POSTGIS_CONTAINER="$("${compose[@]}" ps -q postgis)" \
+                node scripts/smoke/smoke-record-workflow.mjs
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1
 
       # 依赖漏洞扫描门：使用 Trivy 固定版本（0.60.0）对全 6 服务镜像扫描，兼顾依赖漏洞可见性与基线阻断。
       # 流程分为两跑次：

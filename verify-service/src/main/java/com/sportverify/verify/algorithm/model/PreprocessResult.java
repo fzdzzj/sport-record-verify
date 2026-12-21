@@ -18,6 +18,10 @@ public class PreprocessResult {
 
     /** 剔除漂移点后的有效点（规则链输入） */
     private List<Point> validPoints;
+    /** 有效点相邻段的地表距离总和，单位米。 */
+    private double validDistanceMeters;
+    private long coveredDurationMillis;
+    private long sampleSpanMillis;
 
     /** 总点数 */
     private int pointsTotal;

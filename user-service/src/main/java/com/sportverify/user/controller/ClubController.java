@@ -67,7 +67,7 @@ public class ClubController {
         return Result.success(clubService.getMyClub(resolveUserId(request)));
     }
 
-    /** 跑团详情（GET /api/clubs/{clubId}）：补齐团长昵称 */
+    /** 跑团详情（GET /api/clubs/{clubId}）：补齐创建者昵称 */
     @GetMapping("/{clubId}")
     public Result<ClubDTO> detail(@PathVariable("clubId") Long clubId) {
         return Result.success(clubService.getClub(clubId));

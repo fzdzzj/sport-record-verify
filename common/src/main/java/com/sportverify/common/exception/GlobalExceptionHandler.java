@@ -58,6 +58,11 @@ public class GlobalExceptionHandler {
             response.setStatus(403);
         } else if (code == ResultCode.RECORD_NOT_FOUND.getCode()) {
             response.setStatus(404);
+        } else if (code == ResultCode.SUBMISSION_PAYLOAD_CONFLICT.getCode()) {
+            response.setStatus(409);
+        } else if (code == ResultCode.SUBMISSION_BACKLOG.getCode()) {
+            response.setStatus(429);
+            response.setHeader("Retry-After", "10");
         }
         return Result.failure(code, e.getMessage());
     }

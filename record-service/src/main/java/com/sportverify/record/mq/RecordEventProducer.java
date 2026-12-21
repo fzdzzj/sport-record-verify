@@ -1,13 +1,16 @@
 package com.sportverify.record.mq;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sportverify.api.event.RecordStatusChanged;
 import com.sportverify.api.event.RecordVerifyEvents;
 import com.sportverify.api.event.VerifyEventDTO;
 import com.sportverify.common.trace.TraceIds;
+import com.sportverify.record.entity.RecordOutboxEntry;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.client.producer.SendCallback;
 import org.apache.rocketmq.client.producer.SendResult;
+import org.apache.rocketmq.client.producer.SendStatus;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.support.MessageBuilder;
@@ -30,6 +33,25 @@ public class RecordEventProducer {
 
     private final RocketMQTemplate rocketMQTemplate;
     private final ObjectMapper objectMapper;
+
+    public void publishOutbox(RecordOutboxEntry entry) throws Exception {
+        String tag = entry.getEventType();
+        Object event;
+        if (RecordVerifyEvents.TAG_SUBMITTED.equals(tag)) {
+            event = new VerifyEventDTO(entry.getEventId(), entry.getRecordId(), entry.getUserId(),
+                    RecordVerifyEvents.EVENT_SUBMITTED, entry.getCreatedAt());
+        } else if (RecordStatusChanged.isProjectionTag(tag)) {
+            event = new RecordStatusChanged(entry.getEventId(), entry.getRecordId(), entry.getUserId(),
+                    entry.getRecordVersion(), entry.getRecordStatus(), entry.getCreatedAt());
+        } else {
+            throw new IllegalArgumentException("未知记录事件类型：" + tag);
+        }
+        Message<?> message = buildMessage(objectMapper.writeValueAsString(event), entry.getTraceId());
+        SendResult sent = rocketMQTemplate.syncSend(RecordVerifyEvents.TOPIC + ":" + tag, message);
+        if (sent == null || sent.getSendStatus() != SendStatus.SEND_OK) {
+            throw new IllegalStateException("Broker 未确认记录事件：" + entry.getEventId());
+        }
+    }
 
     /**
      * 兼容补偿扫描等调用方：异步提交发送。

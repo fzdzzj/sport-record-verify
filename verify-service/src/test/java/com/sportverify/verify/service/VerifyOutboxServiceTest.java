@@ -1,6 +1,8 @@
 package com.sportverify.verify.service;
 
 import com.sportverify.api.verify.Verdict;
+import com.sportverify.common.exception.BizException;
+import com.sportverify.common.result.ResultCode;
 import com.sportverify.verify.entity.VerificationResult;
 import com.sportverify.verify.entity.VerifyEventOutbox;
 import com.sportverify.verify.mapper.AppealMapper;
@@ -16,7 +18,9 @@ import java.lang.reflect.Method;
 import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -59,35 +63,49 @@ class VerifyOutboxServiceTest {
         return row;
     }
 
-    /** 判定主链路：upsert 判定结果与 insert outbox 待发行行在同一方法内顺序执行（同事务同生共死） */
+    /** 首个终判写证据和 outbox 行。 */
     @Test
-    void persistResultAndEvent_upsertsThenInsertsPendingRow() {
+    void persistResultAndEvent_finalizesThenInsertsPendingRow() {
         VerificationResult result = new VerificationResult();
         result.setRecordId(1L);
         result.setVerdict(Verdict.PASSED.getCode());
         VerifyEventOutbox pending = pendingRow("evt-1");
+        when(verificationResultMapper.finalizeVerifying(result)).thenReturn(1);
         when(verifyEventProducer.newPendingRow(Verdict.PASSED, 1L, 100L)).thenReturn(pending);
 
-        service.persistResultAndEvent(result, Verdict.PASSED, 1L, 100L);
+        assertTrue(service.persistResultAndEvent(result, 100L));
 
         InOrder order = inOrder(verificationResultMapper, outboxMapper);
-        order.verify(verificationResultMapper).upsert(result);
+        order.verify(verificationResultMapper).finalizeVerifying(result);
         order.verify(outboxMapper).insert(pending);
     }
 
-    /** 申诉终判链路：appeal 终判行更新与 outbox 行 insert 顺序执行 */
+    @Test
+    void persistResultAndEvent_whenAlreadyFinalizedSkipsEvent() {
+        VerificationResult result = new VerificationResult();
+        result.setRecordId(1L);
+        result.setVerdict(Verdict.REJECTED.getCode());
+
+        assertFalse(service.persistResultAndEvent(result, 100L));
+        verify(outboxMapper, never()).insert(any(VerifyEventOutbox.class));
+        verify(verifyEventProducer, never()).newPendingRow(any(), any(), any());
+    }
+
+    /** 申诉终态、有效 verdict、outbox 行在同一事务中写入。 */
     @Test
     void updateAppealAndEvent_updatesAppealThenInsertsPendingRow() {
         VerifyEventOutbox pending = pendingRow("evt-9");
         when(appealMapper.updateStatus(9L, 0, 1, "admin", "复核通过")).thenReturn(1);
+        when(verificationResultMapper.updateAppealVerdict(5L, Verdict.PASSED.getCode())).thenReturn(1);
         when(verifyEventProducer.newPendingRow(Verdict.PASSED, 5L, 100L)).thenReturn(pending);
 
         int rows = service.updateAppealAndEvent(9L, 0, 1, "admin", "复核通过",
                 Verdict.PASSED, 5L, 100L);
 
         assertEquals(1, rows);
-        InOrder order = inOrder(appealMapper, outboxMapper);
+        InOrder order = inOrder(appealMapper, verificationResultMapper, outboxMapper);
         order.verify(appealMapper).updateStatus(9L, 0, 1, "admin", "复核通过");
+        order.verify(verificationResultMapper).updateAppealVerdict(5L, Verdict.PASSED.getCode());
         order.verify(outboxMapper).insert(pending);
     }
 
@@ -102,14 +120,40 @@ class VerifyOutboxServiceTest {
 
         assertEquals(0, rows);
         verify(outboxMapper, never()).insert(any(VerifyEventOutbox.class));
+        verify(verificationResultMapper, never()).updateAppealVerdict(any(), any());
         verify(verifyEventProducer, never()).newPendingRow(any(), any(), any());
+    }
+
+    @Test
+    void updateAppealAndEvent_whenRejectionUnchangedStillPublishesReview() {
+        VerifyEventOutbox pending = pendingRow("evt-10");
+        VerificationResult initial = new VerificationResult();
+        initial.setVerdict(Verdict.REJECTED.getCode());
+        when(appealMapper.updateStatus(9L, 0, 2, "admin", null)).thenReturn(1);
+        when(verificationResultMapper.selectById(5L)).thenReturn(initial);
+        when(verifyEventProducer.newPendingRow(Verdict.REJECTED, 5L, 100L)).thenReturn(pending);
+
+        assertEquals(1, service.updateAppealAndEvent(9L, 0, 2, "admin", null,
+                Verdict.REJECTED, 5L, 100L));
+        verify(outboxMapper).insert(pending);
+    }
+
+    @Test
+    void updateAppealAndEvent_whenInitialResultMissingFailsWithoutPublishing() {
+        when(appealMapper.updateStatus(9L, 0, 1, "admin", null)).thenReturn(1);
+
+        BizException failure = assertThrows(BizException.class, () -> service.updateAppealAndEvent(
+                9L, 0, 1, "admin", null, Verdict.PASSED, 5L, 100L));
+
+        assertEquals(ResultCode.RECORD_STATUS_INVALID.getCode(), failure.getCode());
+        verify(outboxMapper, never()).insert(any(VerifyEventOutbox.class));
     }
 
     /** 事务边界判别式：两个写入方法都带 @Transactional(rollbackFor=Exception)（结果行与事件行同生共死） */
     @Test
     void outboxWriteMethods_areTransactionalWithRollbackForException() throws Exception {
         Method persistResult = VerifyOutboxService.class.getMethod("persistResultAndEvent",
-                VerificationResult.class, Verdict.class, Long.class, Long.class);
+                VerificationResult.class, Long.class);
         Method updateAppeal = VerifyOutboxService.class.getMethod("updateAppealAndEvent",
                 Long.class, Integer.class, Integer.class, String.class, String.class,
                 Verdict.class, Long.class, Long.class);

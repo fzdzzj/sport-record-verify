@@ -286,7 +286,7 @@ class ClubServiceTest {
     @Test
     void joinClub_success_incrementsMemberCountAtomically() {
         when(clubMemberMapper.selectOne(any())).thenReturn(null);
-        when(runningClubMapper.selectById(CLUB_ID)).thenReturn(
+        when(runningClubMapper.selectByIdForUpdate(CLUB_ID)).thenReturn(
                 club(CLUB_ID, "黎明跑团", 1, RunningClub.STATUS_ACTIVE));
         when(clubMemberMapper.insert(any(ClubMember.class))).thenReturn(1);
         when(userMapper.selectBatchIds(any())).thenReturn(List.of());
@@ -309,6 +309,8 @@ class ClubServiceTest {
     /** 已加入任何跑团 → 1002 拦截（一人一团）。 */
     @Test
     void joinClub_alreadyInAnyClub_throws1002() {
+        when(runningClubMapper.selectByIdForUpdate(CLUB_ID)).thenReturn(
+                club(CLUB_ID, "黎明跑团", 2, RunningClub.STATUS_ACTIVE));
         ClubMember existing = new ClubMember();
         existing.setUserId(CALLER);
         existing.setClubId(9L);
@@ -323,11 +325,11 @@ class ClubServiceTest {
     @Test
     void joinClub_clubMissingOrDissolved_throws3001() {
         when(clubMemberMapper.selectOne(any())).thenReturn(null);
-        when(runningClubMapper.selectById(CLUB_ID)).thenReturn(null);
+        when(runningClubMapper.selectByIdForUpdate(CLUB_ID)).thenReturn(null);
         BizException missing = assertThrows(BizException.class, () -> service.joinClub(CALLER, CLUB_ID));
         assertEquals(ResultCode.RECORD_NOT_FOUND.getCode(), missing.getCode());
 
-        when(runningClubMapper.selectById(CLUB_ID)).thenReturn(
+        when(runningClubMapper.selectByIdForUpdate(CLUB_ID)).thenReturn(
                 club(CLUB_ID, "黎明跑团", 3, RunningClub.STATUS_DISSOLVED));
         BizException dissolved = assertThrows(BizException.class, () -> service.joinClub(CALLER, CLUB_ID));
         assertEquals(ResultCode.RECORD_NOT_FOUND.getCode(), dissolved.getCode());
@@ -337,7 +339,7 @@ class ClubServiceTest {
     @Test
     void joinClub_duplicateKeyRace_throws1002() {
         when(clubMemberMapper.selectOne(any())).thenReturn(null);
-        when(runningClubMapper.selectById(CLUB_ID)).thenReturn(
+        when(runningClubMapper.selectByIdForUpdate(CLUB_ID)).thenReturn(
                 club(CLUB_ID, "黎明跑团", 1, RunningClub.STATUS_ACTIVE));
         when(clubMemberMapper.insert(any(ClubMember.class)))
                 .thenThrow(new DuplicateKeyException("uk_user_club"));
@@ -352,6 +354,8 @@ class ClubServiceTest {
     /** 普通成员退团：删成员行 + member_count 原子 -1，跑团保持正常。 */
     @Test
     void leaveClub_memberSuccess_decrementsMemberCount() {
+        when(runningClubMapper.selectByIdForUpdate(CLUB_ID)).thenReturn(
+                club(CLUB_ID, "黎明跑团", 2, RunningClub.STATUS_ACTIVE));
         ClubMember member = new ClubMember();
         member.setId(2L);
         member.setClubId(CLUB_ID);
@@ -373,6 +377,8 @@ class ClubServiceTest {
     /** 团长且有其他成员 → 1002 禁止直接退出（需先移交），零写操作。 */
     @Test
     void leaveClub_captainWithOthers_throws1002() {
+        when(runningClubMapper.selectByIdForUpdate(CLUB_ID)).thenReturn(
+                club(CLUB_ID, "黎明跑团", 2, RunningClub.STATUS_ACTIVE));
         ClubMember captain = new ClubMember();
         captain.setId(1L);
         captain.setClubId(CLUB_ID);
@@ -390,6 +396,8 @@ class ClubServiceTest {
     /** 仅剩团长一人退团：删成员行 + status=0 解散 + member_count 清零。 */
     @Test
     void leaveClub_captainAlone_dissolvesClub() {
+        when(runningClubMapper.selectByIdForUpdate(CLUB_ID)).thenReturn(
+                club(CLUB_ID, "黎明跑团", 2, RunningClub.STATUS_ACTIVE));
         ClubMember captain = new ClubMember();
         captain.setId(1L);
         captain.setClubId(CLUB_ID);
@@ -412,6 +420,8 @@ class ClubServiceTest {
     /** 未加入该跑团 → 3001（404）。 */
     @Test
     void leaveClub_notMember_throws3001() {
+        when(runningClubMapper.selectByIdForUpdate(CLUB_ID)).thenReturn(
+                club(CLUB_ID, "黎明跑团", 2, RunningClub.STATUS_ACTIVE));
         when(clubMemberMapper.selectOne(any())).thenReturn(null);
         BizException e = assertThrows(BizException.class, () -> service.leaveClub(CALLER, CLUB_ID));
         assertEquals(ResultCode.RECORD_NOT_FOUND.getCode(), e.getCode());
@@ -439,6 +449,7 @@ class ClubServiceTest {
         assertNotNull(dto);
         assertEquals("黎明跑团", dto.getName());
         assertEquals(5, dto.getMemberCount());
+        assertEquals(ClubMember.ROLE_MEMBER, dto.getMemberRole());
     }
 
     /** 入团记录在、跑团行缺失（脏数据）→ null 兜底。 */
@@ -473,7 +484,7 @@ class ClubServiceTest {
     @Test
     @SuppressWarnings("unchecked")
     void transferCaptain_success_swapsBothRolesAndKeepsMemberCount() {
-        when(runningClubMapper.selectById(CLUB_ID)).thenReturn(
+        when(runningClubMapper.selectByIdForUpdate(CLUB_ID)).thenReturn(
                 club(CLUB_ID, "黎明跑团", 2, RunningClub.STATUS_ACTIVE));
         when(clubMemberMapper.selectOne(any()))
                 .thenReturn(membership(1L, CALLER, ClubMember.ROLE_CAPTAIN))
@@ -507,7 +518,7 @@ class ClubServiceTest {
     /** 非团长（普通成员）操作移交 → 1002 拦截，零写操作。 */
     @Test
     void transferCaptain_operatorNotCaptain_throws1002() {
-        when(runningClubMapper.selectById(CLUB_ID)).thenReturn(
+        when(runningClubMapper.selectByIdForUpdate(CLUB_ID)).thenReturn(
                 club(CLUB_ID, "黎明跑团", 2, RunningClub.STATUS_ACTIVE));
         when(clubMemberMapper.selectOne(any()))
                 .thenReturn(membership(2L, CALLER, ClubMember.ROLE_MEMBER));
@@ -522,7 +533,7 @@ class ClubServiceTest {
     /** 操作者未加入该跑团 → 3001（404），零写操作。 */
     @Test
     void transferCaptain_operatorNotMember_throws3001() {
-        when(runningClubMapper.selectById(CLUB_ID)).thenReturn(
+        when(runningClubMapper.selectByIdForUpdate(CLUB_ID)).thenReturn(
                 club(CLUB_ID, "黎明跑团", 2, RunningClub.STATUS_ACTIVE));
         when(clubMemberMapper.selectOne(any())).thenReturn(null);
 
@@ -535,7 +546,7 @@ class ClubServiceTest {
     /** 目标不是本团在册成员（成员行缺失）→ 3001，零写操作。 */
     @Test
     void transferCaptain_targetNotMemberOfThisClub_throws3001() {
-        when(runningClubMapper.selectById(CLUB_ID)).thenReturn(
+        when(runningClubMapper.selectByIdForUpdate(CLUB_ID)).thenReturn(
                 club(CLUB_ID, "黎明跑团", 2, RunningClub.STATUS_ACTIVE));
         when(clubMemberMapper.selectOne(any()))
                 .thenReturn(membership(1L, CALLER, ClubMember.ROLE_CAPTAIN))
@@ -551,7 +562,7 @@ class ClubServiceTest {
     /** 目标是操作者本人 → 3001，且不再回查目标成员行（校验链短路）、零写操作。 */
     @Test
     void transferCaptain_targetIsOperator_throws3001AndShortCircuits() {
-        when(runningClubMapper.selectById(CLUB_ID)).thenReturn(
+        when(runningClubMapper.selectByIdForUpdate(CLUB_ID)).thenReturn(
                 club(CLUB_ID, "黎明跑团", 2, RunningClub.STATUS_ACTIVE));
         when(clubMemberMapper.selectOne(any()))
                 .thenReturn(membership(1L, CALLER, ClubMember.ROLE_CAPTAIN));
@@ -567,7 +578,7 @@ class ClubServiceTest {
     /** 目标用户完全未入团（无任何成员行）→ 3001，零写操作。 */
     @Test
     void transferCaptain_targetWithoutAnyClub_throws3001() {
-        when(runningClubMapper.selectById(CLUB_ID)).thenReturn(
+        when(runningClubMapper.selectByIdForUpdate(CLUB_ID)).thenReturn(
                 club(CLUB_ID, "黎明跑团", 2, RunningClub.STATUS_ACTIVE));
         // 操作者命中 → 目标（TARGET 从未入团）未命中
         when(clubMemberMapper.selectOne(any()))
@@ -619,5 +630,45 @@ class ClubServiceTest {
         assertTrue(service.listMemberCounts(null).isEmpty());
         assertTrue(service.listMemberCounts(List.of()).isEmpty());
         verify(runningClubMapper, never()).selectBatchIds(any());
+    }
+
+    // ==================== 团名批查（内部端点团名回填支撑） ====================
+
+    /** 批查团名：一次 selectBatchIds 返回仍存在的 clubId→name，不存在的 id 不出现。 */
+    @Test
+    @SuppressWarnings("unchecked")
+    void listClubNames_batchQueriesExistingClubsAndFiltersMissingIds() {
+        when(runningClubMapper.selectBatchIds(any())).thenReturn(List.of(
+                club(CLUB_ID, "黎明跑团", 12, RunningClub.STATUS_ACTIVE),
+                club(78L, "晚风跑团", 5, RunningClub.STATUS_ACTIVE)));
+
+        Map<Long, String> names = service.listClubNames(List.of(CLUB_ID, 78L, 99L));
+
+        assertEquals(2, names.size());
+        assertEquals("黎明跑团", names.get(CLUB_ID));
+        assertEquals("晚风跑团", names.get(78L));
+        assertFalse(names.containsKey(99L), "不存在的跑团不出现在结果中");
+        verify(userMapper, never()).selectBatchIds(any());
+    }
+
+    /** 空入参 / 全 null 入参：直接空表，不查库。 */
+    @Test
+    void listClubNames_emptyArgs_returnsEmptyMap() {
+        assertTrue(service.listClubNames(null).isEmpty());
+        assertTrue(service.listClubNames(List.of()).isEmpty());
+        assertTrue(service.listClubNames(java.util.Arrays.asList((Long) null)).isEmpty());
+        verify(runningClubMapper, never()).selectBatchIds(any());
+    }
+
+    /** 已解散跑团保留 running_club 行与名称：历史榜仍能解析到解散前团名。 */
+    @Test
+    @SuppressWarnings("unchecked")
+    void listClubNames_includesDissolvedClubRowForHistoricalDisplay() {
+        when(runningClubMapper.selectBatchIds(any())).thenReturn(List.of(
+                club(CLUB_ID, "历史跑团", 0, RunningClub.STATUS_DISSOLVED)));
+
+        Map<Long, String> names = service.listClubNames(List.of(CLUB_ID));
+
+        assertEquals("历史跑团", names.get(CLUB_ID));
     }
 }

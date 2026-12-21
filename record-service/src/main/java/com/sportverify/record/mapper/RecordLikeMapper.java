@@ -1,6 +1,7 @@
 package com.sportverify.record.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import com.sportverify.api.record.dto.LikeDTO;
 import com.sportverify.record.entity.RecordLike;
 import org.apache.ibatis.annotations.Delete;
 import org.apache.ibatis.annotations.Insert;
@@ -18,6 +19,20 @@ import java.util.List;
  * 键集分页（{@link #selectRecordLikePairs()} 保留供 IT 直读），兜底读取走 COUNT(*)。</p>
  */
 public interface RecordLikeMapper extends BaseMapper<RecordLike> {
+
+    @Delete("DELETE FROM record_like WHERE record_id = #{recordId} AND user_id = #{userId}")
+    int deletePair(@Param("recordId") Long recordId, @Param("userId") Long userId);
+
+    @Select("""
+            <script>
+            SELECT record_id, COUNT(*) AS like_count,
+                COUNT(CASE WHEN user_id = #{userId,jdbcType=BIGINT} THEN 1 END) &gt; 0 AS liked
+            FROM record_like WHERE record_id IN
+                <foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach>
+            GROUP BY record_id
+            </script>
+            """)
+    List<LikeDTO> countAndMembership(@Param("ids") List<Long> recordIds, @Param("userId") Long userId);
 
     /**
      * 单条幂等插入（INSERT IGNORE）：联合主键冲突时静默跳过 → 不产生重复行

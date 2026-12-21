@@ -7,13 +7,18 @@ import com.sportverify.verify.algorithm.model.PreprocessResult;
 import com.sportverify.verify.algorithm.model.RuleHit;
 import com.sportverify.verify.algorithm.model.VerdictResult;
 import com.sportverify.verify.algorithm.rule.Rule;
+import com.sportverify.verify.algorithm.rule.R5OffRoadRule;
 import com.sportverify.verify.config.VerifyProperties;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 校验引擎（审批版 §5.2 / 规范「规则链判定」「判定聚合」）。
@@ -37,6 +42,10 @@ import java.util.List;
 @Component
 @RequiredArgsConstructor
 public class VerifyEngine {
+    private static final String ENGINE_VERSION = "track-rules-2026-12-evidence-v1";
+
+    private static final BigDecimal MAX_VERIFIED_DISTANCE_KM = new BigDecimal("999999.99");
+    private static final BigDecimal ZERO_DISTANCE_KM = new BigDecimal("0.00");
 
     /** 预处理漂移过滤 */
     private final TrackPreprocessor preprocessor;
@@ -63,13 +72,16 @@ public class VerifyEngine {
      */
     public VerdictResult verify(List<TrackPointDTO> dtoPoints, VerifyProperties props, SportType sportType) {
         // Step1 预处理：漂移过滤（原始数组保留待审计）
-        PreprocessResult pre = preprocessor.preprocess(dtoPoints, props.getRules().getVDrift());
+        PreprocessResult pre = preprocessor.preprocess(dtoPoints, props.getRules().getVDrift(),
+                props.getRules().getMaxSampleGapSeconds());
 
         // Step2 按运动类型解析 R1-R4 阈值集（缺省回退 RUNNING，见 ADR-0004 §5）
         VerifyProperties.Rules.RuleThreshold threshold = props.getRules().threshold(sportType);
 
         // Step3 规则链：先汇总预处理软证据，再按序执行 R1-R4，收集全部命中
         List<RuleHit> hits = new ArrayList<>();
+        Map<String, String> outcomes = new LinkedHashMap<>();
+        String roadDatasetVersion = null;
         if (pre.isSuspicious()) {
             // 规范场景「高漂移比例记软证据」：driftRatio > 30% 记 PREPROCESS_SUSPICIOUS
             hits.add(new RuleHit("PREPROCESS_SUSPICIOUS", RuleLevel.SOFT,
@@ -82,11 +94,24 @@ public class VerifyEngine {
             // 范围；坏规则被跳过属单规则 fail-open，由 E11 前半 R2 前置校验 + log.error 告警补偿
             // （已知权衡登记 spec §5 预注册 3）。
             try {
-                RuleHit hit = rule.evaluate(pre.getValidPoints(), props.getRules(), threshold);
+                RuleHit hit;
+                if (rule instanceof R5OffRoadRule offRoad) {
+                    R5OffRoadRule.Evaluation evaluation = offRoad.evaluateWithEvidence(pre.getValidPoints(), props.getRules());
+                    hit = evaluation.hit();
+                    outcomes.put(rule.code(), evaluation.outcome());
+                    roadDatasetVersion = evaluation.roadDatasetVersion();
+                } else if (pre.getValidPoints().size() < 2) {
+                    outcomes.put(rule.code(), "SKIPPED_TOO_FEW_POINTS");
+                    continue;
+                } else {
+                    hit = rule.evaluate(pre.getValidPoints(), props.getRules(), threshold);
+                    outcomes.put(rule.code(), hit == null ? "NO_HIT" : "HIT");
+                }
                 if (hit != null) {
                     hits.add(hit);
                 }
             } catch (RuntimeException e) {
+                outcomes.put(rule.code(), "SKIPPED_RULE_ERROR");
                 log.error("规则执行异常，跳过该规则：rule={}, msg={}",
                         rule.getClass().getSimpleName(), e.getMessage(), e);
             }
@@ -95,10 +120,12 @@ public class VerifyEngine {
         // Step4 判定聚合 + 评分（规范「判定聚合」）
         long hardCount = hits.stream().filter(h -> h.getLevel() == RuleLevel.HARD).count();
         long softCount = hits.stream().filter(h -> h.getLevel() == RuleLevel.SOFT).count();
+        boolean decisiveSoftHit = hits.stream().anyMatch(h -> h.getLevel() == RuleLevel.SOFT
+                && !"R4_DISTANCE".equals(h.getRule()));
         Verdict verdict;
         if (hardCount > 0) {
             verdict = Verdict.REJECTED;                                  // 命中 HARD → 拒绝
-        } else if (softCount > 0) {
+        } else if (decisiveSoftHit) {
             verdict = props.getPolicy().isSoftOnlyReject()
                     ? Verdict.REJECTED                                   // 仅 SOFT → 默认拒绝
                     : Verdict.PASSED;                                    // 宽松策略 → 通过（带可疑标记）
@@ -110,11 +137,29 @@ public class VerifyEngine {
         VerdictResult result = VerdictResult.builder()
                 .verdict(verdict)
                 .score(score)
+                .verifiedDistanceKm(verifiedDistanceKm(pre.getValidDistanceMeters()))
+                .verifiedDurationSeconds((int) Math.min(Integer.MAX_VALUE, pre.getCoveredDurationMillis() / 1000L))
+                .validCoverageRatio(pre.getSampleSpanMillis() == 0 ? BigDecimal.ZERO.setScale(4)
+                        : BigDecimal.valueOf(pre.getCoveredDurationMillis())
+                                .divide(BigDecimal.valueOf(pre.getSampleSpanMillis()), 4, RoundingMode.HALF_UP))
+                .engineVersion(ENGINE_VERSION)
+                .roadDatasetVersion(roadDatasetVersion)
+                .ruleOutcomes(outcomes)
                 .hits(hits)
                 .preprocess(pre)
                 .build();
         log.info("判定完成：sportType={}, verdict={}, score={}, hits={}",
                 sportType == null ? "RUNNING(缺省)" : sportType.name(), verdict, score, hits.size());
         return result;
+    }
+
+    private static BigDecimal verifiedDistanceKm(double validDistanceMeters) {
+        BigDecimal distance = BigDecimal.valueOf(validDistanceMeters).movePointLeft(3)
+                .setScale(2, RoundingMode.HALF_UP);
+        if (distance.compareTo(MAX_VERIFIED_DISTANCE_KM) > 0) {
+            log.warn("有效轨迹累计里程超出存储范围，无法核定，计入 0 公里：distanceKm={}", distance);
+            return ZERO_DISTANCE_KM;
+        }
+        return distance;
     }
 }

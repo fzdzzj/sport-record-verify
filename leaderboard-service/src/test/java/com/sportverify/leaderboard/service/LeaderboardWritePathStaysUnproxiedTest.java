@@ -51,6 +51,8 @@ class LeaderboardWritePathStaysUnproxiedTest {
                     DataSourceTransactionManagerAutoConfiguration.class,
                     TransactionAutoConfiguration.class))
             .withBean(DataSource.class, () -> mock(DataSource.class))
+            .withBean(LeaderboardSourceSync.class, () -> mock(LeaderboardSourceSync.class))
+            .withBean(SegmentEffortService.class, () -> mock(SegmentEffortService.class))
             .withBean(LeaderboardService.class, () -> leaderboardService)
             .withBean(LeaderboardController.class, () -> new LeaderboardController(leaderboardService));
 

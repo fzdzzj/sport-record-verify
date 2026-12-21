@@ -72,11 +72,17 @@ public class R5OffRoadRule implements Rule {
     @Override
     public RuleHit evaluate(List<Point> points, VerifyProperties.Rules rules,
                             VerifyProperties.Rules.RuleThreshold typeThreshold) {
+        return evaluateWithEvidence(points, rules).hit();
+    }
+
+    public record Evaluation(RuleHit hit, String outcome, String roadDatasetVersion) { }
+
+    public Evaluation evaluateWithEvidence(List<Point> points, VerifyProperties.Rules rules) {
         // R5 与运动类型弱相关，维持通用：阈值取全局 rules（含 R5 配置），typeThreshold 忽略
         VerifyProperties.R5 r5 = rules.getR5();
         // 点数不足不匹配：短轨迹无统计意义，且避免提交远端调用的无谓开销
         if (points == null || points.size() < r5.getMinPoints()) {
-            return null;
+            return new Evaluation(null, "SKIPPED_TOO_FEW_POINTS", null);
         }
 
         // 组装匹配请求：把预处理后的有效点转为 mapmatch 契约（seq/lat/lng/ts 原样透传）
@@ -89,17 +95,22 @@ public class R5OffRoadRule implements Rule {
         } catch (Exception e) {
             // 熔断降级：mapmatch 不可用 → R5 不命中，不阻断校验主链路（规范「服务不可用降级」）
             recordDegradation("异常：" + e.getMessage());
-            return null;
+            return new Evaluation(null, "SKIPPED_MAPMATCH_UNAVAILABLE", null);
         }
         if (result == null) {
             recordDegradation("返回空结果");
-            return null;
+            return new Evaluation(null, "SKIPPED_MAPMATCH_EMPTY_RESPONSE", null);
         }
 
         // 成功评估：连续降级计数归零；跨阈值降级后的恢复记 warn 供观测
         int prevStreak = degradationStreak.getAndSet(0);
         if (prevStreak >= DEGRADATION_ALERT_THRESHOLD) {
             log.warn("R5 降级恢复：连续降级 {} 次后 mapmatch 恢复可用", prevStreak);
+        }
+
+        String version = result.getRoadDatasetVersion();
+        if (result.getSamplesWithNearbyRoad() != null && result.getSamplesWithNearbyRoad() == 0) {
+            return new Evaluation(null, "SKIPPED_NO_NEARBY_ROADS", version);
         }
 
         double ratio = result.getOffRoadRatio();
@@ -110,13 +121,13 @@ public class R5OffRoadRule implements Rule {
 
         // 极端偏离（超 HARD 阈值）升级硬证据：整段悬浮作弊特征明确，直接拒绝
         if (ratio > r5.getHardOffRoadRatio()) {
-            return new RuleHit(code(), RuleLevel.HARD, detail);
+            return new Evaluation(new RuleHit(code(), RuleLevel.HARD, detail), "HIT", version);
         }
         // 超 SOFT 阈值记软证据：参与 SOFT 计分/soft-only-reject 策略
         if (ratio > r5.getOffRoadRatio()) {
-            return new RuleHit(code(), level(), detail);
+            return new Evaluation(new RuleHit(code(), level(), detail), "HIT", version);
         }
-        return null;
+        return new Evaluation(null, "NO_HIT", version);
     }
 
     /**

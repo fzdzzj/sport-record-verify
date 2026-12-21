@@ -13,8 +13,9 @@ test.describe('记录列表渲染（route-mock）', () => {
 
     const myCard = page.locator('.ant-card', { hasText: '我的记录 / 个人统计' }).first()
     await expect(myCard.getByText('记录数')).toBeVisible()
-    // 统计卡与近 30 天里程来自 /my/stats 全量聚合（TASK-231/233）：总里程 = 25 条累加、通过率 = 6/25 = 24.0%
+    // 通过率为 6/25，里程只汇总通过的 6 条记录。
     await expect(myCard.getByText('25', { exact: true })).toBeVisible()
+    await expect(myCard.getByText('通过记录累计里程 (km)', { exact: true })).toBeVisible()
     await expect(myCard.getByText(totalDistanceSum().toFixed(2), { exact: true })).toBeVisible()
     await expect(myCard.getByText('24.0%', { exact: true })).toBeVisible()
     await expect(myCard.getByText('当前 5 天 · 最长 12 天')).toBeVisible()

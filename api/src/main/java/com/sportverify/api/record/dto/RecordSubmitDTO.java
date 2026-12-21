@@ -29,7 +29,7 @@ public class RecordSubmitDTO implements Serializable {
 
     private static final long serialVersionUID = 1L;
 
-    /** 客户端幂等键（必填，唯一，重复提交返回原结果 3004） */
+    /** 用户范围内的幂等键。相同内容重试返回原结果，改换内容须换键。 */
     @NotBlank(message = "requestId 不能为空")
     @Size(max = 64, message = "requestId 长度不能超过 64")
     private String requestId;

@@ -18,6 +18,11 @@
 # ============================================================
 
 services:
+  rocketmq-broker:
+    environment:
+      # NameServer 下发此地址。应用容器通过 Compose DNS 直连 Broker，基础编排单独使用时仍走宿主机回环。
+      ROCKETMQ_BROKER_HOST: rocketmq-broker
+
   gateway-service:
     build:
       context: .
@@ -74,6 +79,7 @@ services:
       SPRING_CLOUD_NACOS_DISCOVERY_SERVER_ADDR: nacos:8848
       SPRING_CLOUD_NACOS_CONFIG_SERVER_ADDR: nacos:8848
       SPRING_DATA_REDIS_HOST: redis
+      ROCKETMQ_NAME_SERVER: rocketmq-namesrv:9876
       # 口令沿用 yml 的 ${MYSQL_ROOT_PASSWORD:root} 占位（.env 未注入时用中间件默认 root，仅限本地）
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/user_db?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
       # WS STOMP 握手层 Origin 白名单（CSWSH 纵深，TASK-250 D5）：复用网关 CORS_ALLOWED_ORIGINS
@@ -91,6 +97,8 @@ services:
       mysql:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      rocketmq-broker:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8081 || exit 1"]
@@ -194,7 +202,7 @@ services:
       SPRING_CLOUD_NACOS_CONFIG_SERVER_ADDR: nacos:8848
       SPRING_DATA_REDIS_HOST: redis
       ROCKETMQ_NAME_SERVER: rocketmq-namesrv:9876
-      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/record_db?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/${LEADERBOARD_MYSQL_SCHEMA:-record_db}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
       # 治理面签名凭证 HMAC 密钥（TASK-201）：必填，与网关同键同批重启，缺失/弱 key 治理面失败关闭
       GOVERNANCE_TOKEN: "${GOVERNANCE_TOKEN:?required: cp scripts/verify/env.example .env}"
       # 内部接口共享密钥（TASK-251 R3）：leaderboard-service 的 /internal/** 校验值，compose 路径必填
@@ -231,7 +239,7 @@ services:
       TZ: Asia/Shanghai
       SPRING_CLOUD_NACOS_DISCOVERY_SERVER_ADDR: nacos:8848
       SPRING_CLOUD_NACOS_CONFIG_SERVER_ADDR: nacos:8848
-      SPRING_DATASOURCE_URL: jdbc:postgresql://postgis:5432/road_db?stringtype=unspecified
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgis:5432/road_db?stringtype=unspecified&connectTimeout=3&socketTimeout=5
       # 内部接口共享密钥（TASK-251 R3）：mapmatch-service 的 /internal/** 校验值，compose 路径必填
       INTERNAL_API_TOKEN: "${INTERNAL_API_TOKEN:?required: cp scripts/verify/env.example .env}"
     ports:

@@ -21,7 +21,6 @@ import com.sportverify.record.entity.TrackPointArchive;
 import com.sportverify.record.mapper.SportRecordMapper;
 import com.sportverify.record.mapper.TrackPointArchiveMapper;
 import com.sportverify.record.mapper.TrackPointMapper;
-import com.sportverify.record.mq.RecordEventProducer;
 import com.sportverify.record.mapper.RecordLikeMapper;
 import com.sportverify.record.service.RecordLikeService;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
@@ -30,6 +29,7 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.sportverify.api.verify.VerifyApi;
+import com.sportverify.api.verify.dto.AppealCreateDTO;
 import com.sportverify.api.verify.dto.AppealDTO;
 import com.sportverify.api.verify.dto.VerificationResultDTO;
 import com.sportverify.common.result.Result;
@@ -63,6 +63,7 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.anyInt;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -84,9 +85,8 @@ class SportRecordServiceTest {
     private SportRecordMapper sportRecordMapper;
     private TrackPointMapper trackPointMapper;
     private TrackPointArchiveMapper trackPointArchiveMapper;
-    private RecordEventProducer recordEventProducer;
+    private RecordOutbox recordOutbox;
     private VerifyApi verifyApi;
-    private VerifyDegradeService verifyDegradeService;
     private com.sportverify.api.user.UserApi userApi;
     private RecordLikeMapper recordLikeMapper;
     private RecordLikeService recordLikeService;
@@ -98,18 +98,19 @@ class SportRecordServiceTest {
         sportRecordMapper = mock(SportRecordMapper.class);
         trackPointMapper = mock(TrackPointMapper.class);
         trackPointArchiveMapper = mock(TrackPointArchiveMapper.class);
-        recordEventProducer = mock(RecordEventProducer.class);
+        recordOutbox = mock(RecordOutbox.class);
+        when(sportRecordMapper.delete(any())).thenReturn(1);
         verifyApi = mock(VerifyApi.class);
-        verifyDegradeService = mock(VerifyDegradeService.class);
         userApi = mock(com.sportverify.api.user.UserApi.class);
         recordLikeMapper = mock(RecordLikeMapper.class);
         recordLikeService = mock(RecordLikeService.class);
         leaderboardApi = mock(LeaderboardApi.class);
         service = new SportRecordService(sportRecordMapper, trackPointMapper, trackPointArchiveMapper,
-                recordEventProducer, verifyApi, verifyDegradeService, userApi);
+                recordOutbox, verifyApi, userApi);
         service.setRecordLikeMapper(recordLikeMapper);
         service.setRecordLikeService(recordLikeService);
         service.setLeaderboardApi(leaderboardApi);
+        service.setRecordAppeals(new RecordAppealAcceptance(sportRecordMapper, recordOutbox, verifyApi));
         // 无 Spring：@Value 不生效；setField 模拟产品默认 true（与 properties/@Value 缺省一致）
         ReflectionTestUtils.setField(service, "batchInsertEnabled", true);
     }
@@ -136,21 +137,6 @@ class SportRecordServiceTest {
             r.setId(100L);
             return 1;
         }).when(sportRecordMapper).insert(any(SportRecord.class));
-    }
-
-    /** MQ 异步发送成功：不调用 onFailure */
-    private void stubPublishSuccess() {
-        doAnswer(inv -> null).when(recordEventProducer)
-                .publishSubmitted(anyLong(), anyLong(), any());
-    }
-
-    /** MQ 异步发送失败：立即执行 onFailure（单测不引入真 MQ） */
-    private void stubPublishFailure() {
-        doAnswer(inv -> {
-            Runnable onFailure = inv.getArgument(2);
-            onFailure.run();
-            return null;
-        }).when(recordEventProducer).publishSubmitted(anyLong(), anyLong(), any());
     }
 
     private RecordSubmitDTO dto(int sz, Integer sportType) {
@@ -181,7 +167,7 @@ class SportRecordServiceTest {
      * 规范「提交事务不落不可见中间态」判别式：首次提交 INSERT 必须直接落
      * status=VERIFYING / version=0，submit 路径对 updateStatus 的调用次数为 0
      * （SUBMITTED 只作为历史行/回调路径的合法状态）；响应仍为 VERIFYING，
-     * afterCommit 仍发 SUBMITTED 事件。
+     * 写入待投递的 SUBMITTED 事件。
      *
      * <p>updateStatus 打桩返回 1 行只为让旧实现（先 INSERT SUBMITTED 再 UPDATE）
      * 走完全程，使红落在 INSERT 参数断言上而非迁移 0 行异常；新实现下该桩不被触碰
@@ -189,10 +175,9 @@ class SportRecordServiceTest {
      */
     @Test
     void submit_insertsVerifyingDirectly_andNeverCallsUpdateStatus() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         when(sportRecordMapper.updateStatus(100L, RecordStatus.SUBMITTED.getCode(),
                 RecordStatus.VERIFYING.getCode(), 0)).thenReturn(1);
-        stubPublishSuccess();
         stubInsertReturnsId();
 
         inTx(() -> {
@@ -208,7 +193,7 @@ class SportRecordServiceTest {
                 "首次提交 INSERT 必须直接落 VERIFYING，不得先落 SUBMITTED 再 UPDATE");
         assertEquals(0, inserted.getVersion());
         verify(sportRecordMapper, never()).updateStatus(anyLong(), anyInt(), anyInt(), anyInt());
-        verify(recordEventProducer).publishSubmitted(eq(100L), eq(100L), any());
+        verify(recordOutbox).appendSubmission(100L, 100L);
     }
 
     /**
@@ -218,8 +203,7 @@ class SportRecordServiceTest {
     @Test
     void submit_happyPath_batchDisabled_writesPointsAndInsertsVerifying() {
         ReflectionTestUtils.setField(service, "batchInsertEnabled", false);
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
-        stubPublishSuccess();
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         stubInsertReturnsId();
 
         inTx(() -> {
@@ -236,15 +220,14 @@ class SportRecordServiceTest {
         assertEquals(RecordStatus.VERIFYING.getCode(), insertCaptor.getValue().getStatus());
         verify(trackPointMapper, times(2)).insert(any(TrackPoint.class));
         verify(sportRecordMapper, never()).updateStatus(anyLong(), anyInt(), anyInt(), anyInt());
-        verify(recordEventProducer).publishSubmitted(eq(100L), eq(100L), any());
+        verify(recordOutbox).appendSubmission(100L, 100L);
     }
 
     /** 默认/true → 走多值 insertBatch，不再逐条 insert */
     @Test
     void submit_empty_sportTypeDefaultsToRunning_andBatchEnabled_usesBatchInsert() {
         ReflectionTestUtils.setField(service, "batchInsertEnabled", true);
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
-        stubPublishSuccess();
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         stubInsertReturnsId();
 
         inTx(() -> {
@@ -256,19 +239,19 @@ class SportRecordServiceTest {
         verify(trackPointMapper).insertBatch(any());
     }
 
-    /** 轨迹点写入失败 → 事务回滚路径：不注册 afterCommit，不发 MQ（ADR-0009） */
+    /** 轨迹点写入失败 → 事务回滚路径：不追加待投递消息（ADR-0009） */
     @Test
     void submit_trackInsertFails_doesNotPublishSubmitted() {
         ReflectionTestUtils.setField(service, "batchInsertEnabled", false);
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         stubInsertReturnsId();
         when(trackPointMapper.insert(any(TrackPoint.class)))
                 .thenThrow(new RuntimeException("track insert failed"));
 
         inTx(() -> assertThrows(RuntimeException.class, () -> service.submit(dto(2, 1))), false);
 
-        // 异常抛出前不会走到 registerSynchronization；即便 flush afterCommit 也不会有回调
-        verify(recordEventProducer, never()).publishSubmitted(anyLong(), anyLong(), any());
+        // 轨迹写入失败后不能追加待投递消息。
+        verify(recordOutbox, never()).appendSubmission(anyLong(), anyLong());
         verify(verifyApi, never()).triggerVerify(anyLong());
     }
 
@@ -279,14 +262,13 @@ class SportRecordServiceTest {
      */
     @Test
     void submit_txTimingOn_armsConnWaitBeforeFirstSql_disarmsAfterCompletion() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         stubInsertReturnsId();
-        stubPublishSuccess();
         boolean[] armedDuringFirstSql = {false};
         doAnswer(inv -> {
             armedDuringFirstSql[0] = SubmitTxTiming.connWaitArmed();
             return null;
-        }).when(sportRecordMapper).selectByRequestId("req-1");
+        }).when(sportRecordMapper).selectByRequestId(100L, "req-1", false);
 
         ReflectionTestUtils.setField(service, "txTimingEnabled", true);
         TransactionSynchronizationManager.initSynchronization();
@@ -311,7 +293,7 @@ class SportRecordServiceTest {
             doAnswer(inv -> {
                 armedOnSecond[0] = SubmitTxTiming.connWaitArmed();
                 return null;
-            }).when(sportRecordMapper).selectByRequestId("req-2");
+            }).when(sportRecordMapper).selectByRequestId(100L, "req-2", false);
             RecordSubmitDTO second = dto(1, 1);
             second.setRequestId("req-2");
             service.submit(second);
@@ -330,7 +312,7 @@ class SportRecordServiceTest {
         existing.setId(7L);
         existing.setRequestId("req-1");
         existing.setStatus(RecordStatus.PASSED.getCode());
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(existing);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(existing);
 
         inTx(() -> {
             RecordSubmitResultDTO result = service.submit(dto(1, 1));
@@ -343,17 +325,33 @@ class SportRecordServiceTest {
         verify(trackPointMapper, never()).insert(any(TrackPoint.class));
     }
 
+    @Test
+    void submit_sameScopedKeyDifferentPayload_rejectsWithoutReturningOriginal() {
+        RecordSubmitDTO input = dto(2, 1);
+        SportRecord existing = new SportRecord();
+        existing.setUserId(100L);
+        existing.setRequestFingerprint(SubmissionFingerprint.of(input, 1, 0));
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(existing);
+        input.getPoints().getFirst().setLat(new BigDecimal("30.15"));
+
+        BizException conflict = assertThrows(BizException.class, () -> service.submit(input));
+
+        assertEquals(ResultCode.SUBMISSION_PAYLOAD_CONFLICT.getCode(), conflict.getCode());
+        verify(sportRecordMapper, never()).insert(any(SportRecord.class));
+        verifyNoInteractions(recordOutbox);
+    }
+
     /** 并发重复提交：insert 命中唯一键 → 回查原记录幂等返回 */
     @Test
     void submit_duplicateKeyOnInsert_returnsOrigin() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         when(sportRecordMapper.insert(any(SportRecord.class)))
                 .thenThrow(new DuplicateKeyException("uk_request_id"));
         SportRecord origin = new SportRecord();
         origin.setId(8L);
         origin.setRequestId("req-1");
         origin.setStatus(RecordStatus.VERIFYING.getCode());
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(origin);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", true)).thenReturn(origin);
 
         inTx(() -> {
             RecordSubmitResultDTO result = service.submit(dto(1, 1));
@@ -365,7 +363,7 @@ class SportRecordServiceTest {
     /** 幂等冲突但原记录查询失败 → 系统错误（不做错误掩盖） */
     @Test
     void submit_duplicateKeyButNoOrigin_throwsSystemError() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null, null); // 前置无 + 回查无
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null, null); // 前置无 + 回查无
         when(sportRecordMapper.insert(any(SportRecord.class)))
                 .thenThrow(new DuplicateKeyException("uk_request_id"));
 
@@ -376,7 +374,7 @@ class SportRecordServiceTest {
     /** 未知运动类型（枚举外）→ 3007 拒绝，不落库 */
     @Test
     void submit_unknownSportType_rejected() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         BizException e = assertThrows(BizException.class, () -> service.submit(dto(1, 99)));
         assertEquals(ResultCode.SPORT_TYPE_INVALID.getCode(), e.getCode());
         verify(sportRecordMapper, never()).insert(any(SportRecord.class));
@@ -388,9 +386,8 @@ class SportRecordServiceTest {
     @Test
     @SuppressWarnings("unchecked")
     void submit_visibilityNull_persistsPublic() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         stubInsertReturnsId();
-        stubPublishSuccess();
 
         inTx(() -> assertEquals(RecordStatus.VERIFYING.getCode(), service.submit(dto(1, 1)).getStatus()), true);
 
@@ -404,15 +401,15 @@ class SportRecordServiceTest {
     void submit_visibilityExplicit_persistsExactly() {
         for (int vis : new int[]{1, 2}) {
             SportRecordMapper localMapper = mock(SportRecordMapper.class);
-            when(localMapper.selectByRequestId("req-1")).thenReturn(null);
+            when(localMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
             doAnswer(inv -> {
                 SportRecord r = inv.getArgument(0);
                 r.setId(100L);
                 return 1;
             }).when(localMapper).insert(any(SportRecord.class));
             SportRecordService localService = new SportRecordService(localMapper,
-                    trackPointMapper, trackPointArchiveMapper, recordEventProducer,
-                    verifyApi, verifyDegradeService, userApi);
+                    trackPointMapper, trackPointArchiveMapper, recordOutbox,
+                    verifyApi, userApi);
             ReflectionTestUtils.setField(localService, "batchInsertEnabled", true);
 
             RecordSubmitDTO req = dto(1, 1);
@@ -429,7 +426,7 @@ class SportRecordServiceTest {
     /** 枚举外可见性 → 3007 拒绝，不落库（与未知运动类型同款 resolveSportType 先例） */
     @Test
     void submit_visibilityOutOfRange_rejected() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         RecordSubmitDTO req = dto(1, 1);
         req.setVisibility(99);
 
@@ -438,33 +435,15 @@ class SportRecordServiceTest {
         verify(sportRecordMapper, never()).insert(any(SportRecord.class));
     }
 
-    // ==================== 提交后事件降级（afterCommit） ====================
-
-    /** MQ 发布失败 → Feign 直调触发校验（verify 正常，不转人工） */
     @Test
-    void submit_mqPublishFail_feignDirectCallTriggersVerify() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
-        stubPublishFailure();
+    void submit_outboxInsertFailsDoesNotReportSuccess() {
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         stubInsertReturnsId();
+        doThrow(new IllegalStateException("outbox write failed")).when(recordOutbox).appendSubmission(100L, 100L);
 
-        inTx(() -> service.submit(dto(0, 1)), true);
+        inTx(() -> assertThrows(IllegalStateException.class, () -> service.submit(dto(0, 1))), false);
 
-        verify(verifyApi).triggerVerify(100L);
-        verify(verifyDegradeService, never()).degradeToManualReview(anyLong(), any());
-    }
-
-    /** MQ 失败 + Feign 直调也失败（verify 熔断）→ 熔断降级转人工，主链路不挂 */
-    @Test
-    void submit_mqAndFeignFail_degradeToManualReview() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
-        stubPublishFailure();
-        when(verifyApi.triggerVerify(100L)).thenThrow(new RuntimeException("verify 熔断 OPEN"));
-        stubInsertReturnsId();
-
-        inTx(() -> service.submit(dto(0, 1)), true);
-
-        verify(verifyApi).triggerVerify(100L);
-        verify(verifyDegradeService).degradeToManualReview(eq(100L), any());
+        verifyNoInteractions(verifyApi);
     }
 
     // ==================== 物理推导与合理性校验（TASK-234） ====================
@@ -482,7 +461,7 @@ class SportRecordServiceTest {
     /** 红 R1a：显式 startTime > endTime → 拒绝（不得倒流），不落库 */
     @Test
     void submit_startTimeAfterEndTime_rejected() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         RecordSubmitDTO req = dto(1, 1);
         req.setStartTime(LocalDateTime.now().minusDays(2));
         req.setEndTime(LocalDateTime.now().minusDays(3));
@@ -495,7 +474,7 @@ class SportRecordServiceTest {
     /** 红 R1b：显式 startTime 为未来时间 → 拒绝，不落库 */
     @Test
     void submit_startTimeInFuture_rejected() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         RecordSubmitDTO req = dto(1, 1);
         req.setStartTime(LocalDateTime.now().plusDays(1));
         req.setEndTime(req.getStartTime().plusMinutes(30)); // endTime 同步后移，避免先命中倒流校验
@@ -512,9 +491,8 @@ class SportRecordServiceTest {
      */
     @Test
     void submit_missingMetrics_derivesFromTrackPoints() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         stubInsertReturnsId();
-        stubPublishSuccess();
 
         RecordSubmitDTO req = dto(1, 1);
         req.setStartTime(null);
@@ -544,9 +522,8 @@ class SportRecordServiceTest {
     /** 绿 R2b：部分字段缺失 → 只推导缺失项，显式提供项原样落库 */
     @Test
     void submit_partialMissingMetrics_derivesOnlyMissing() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         stubInsertReturnsId();
-        stubPublishSuccess();
 
         LocalDateTime start = LocalDateTime.now().minusDays(1);
         LocalDateTime end = start.plusMinutes(30);
@@ -573,9 +550,8 @@ class SportRecordServiceTest {
     /** 绿 R2c：四字段全显式提供 → 原样落库（不做推导，也不触发缺字段推导路径） */
     @Test
     void submit_explicitMetrics_persistedAsIs() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         stubInsertReturnsId();
-        stubPublishSuccess();
 
         LocalDateTime start = LocalDateTime.now().minusDays(1);
         LocalDateTime end = start.plusMinutes(30);
@@ -603,9 +579,8 @@ class SportRecordServiceTest {
     /** R4-1 跨日提交：UTC 前一日 16:00Z 恰为东八当日 00:00 → start_time 归东八当日（修前 UTC 墙钟归前一日 16:00）。 */
     @Test
     void submit_tzCrossDayBoundary_utcPrevDay1600DerivesEastEightMidnight() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         stubInsertReturnsId();
-        stubPublishSuccess();
 
         RecordSubmitDTO req = dto(0, 1);
         req.setStartTime(null);
@@ -626,10 +601,9 @@ class SportRecordServiceTest {
     /** R4-2 东八 23:59 日界两侧：23:59 提交归当天、+2 分钟（东八次日 00:01）归次日。 */
     @Test
     void submit_tzBoundary2359SameDay_plus2minNextDay() {
-        when(sportRecordMapper.selectByRequestId("req-tz-2359")).thenReturn(null);
-        when(sportRecordMapper.selectByRequestId("req-tz-0001")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-tz-2359", false)).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-tz-0001", false)).thenReturn(null);
         stubInsertReturnsId();
-        stubPublishSuccess();
 
         RecordSubmitDTO before = dto(0, 1);
         before.setRequestId("req-tz-2359");
@@ -665,9 +639,8 @@ class SportRecordServiceTest {
     /** R4-3 晨跑归日：东八 07:00（= UTC 前一日 23:00Z）→ start_time 归东八当日 07:00（修前 UTC 墙钟形态为前一日 23:00，myStreak 会误断签）。 */
     @Test
     void submit_tzMorningRun0700_derivesEastEightSameDay() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         stubInsertReturnsId();
-        stubPublishSuccess();
 
         RecordSubmitDTO req = dto(0, 1);
         req.setStartTime(null);
@@ -721,10 +694,9 @@ class SportRecordServiceTest {
      */
     @Test
     void submit_tzWeekAndMonthBoundary_derivesNewWindowDay() {
-        when(sportRecordMapper.selectByRequestId("req-tz-week")).thenReturn(null);
-        when(sportRecordMapper.selectByRequestId("req-tz-month")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-tz-week", false)).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-tz-month", false)).thenReturn(null);
         stubInsertReturnsId();
-        stubPublishSuccess();
 
         RecordSubmitDTO week = dto(0, 1);
         week.setRequestId("req-tz-week");
@@ -766,9 +738,8 @@ class SportRecordServiceTest {
      */
     @Test
     void submit_justFinishedTrack_derivedStartNotRejectedAsFuture() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         stubInsertReturnsId();
-        stubPublishSuccess();
 
         Instant start = Instant.now().minusSeconds(30 * 60);
         RecordSubmitDTO req = dto(0, 1);
@@ -793,7 +764,7 @@ class SportRecordServiceTest {
     /** 红 R2d：轨迹首末点 ts 倒流（首点晚于末点）→ 推导后 startTime > endTime 拒绝，不落库 */
     @Test
     void submit_reversedPointTimestamps_rejected() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         RecordSubmitDTO req = dto(1, 1);
         req.setStartTime(null);
         req.setEndTime(null);
@@ -811,7 +782,7 @@ class SportRecordServiceTest {
     /** 红 R2e：轨迹点 ts 指向未来 → 推导 startTime 为未来时间拒绝（UTC 帧比对，跨时区确定） */
     @Test
     void submit_futurePointTimestamps_rejected() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         long futureTs = System.currentTimeMillis() + 86_400_000L; // 明天
         RecordSubmitDTO req = dto(1, 1);
         req.setStartTime(null);
@@ -830,7 +801,7 @@ class SportRecordServiceTest {
     /** 红 R2f：需推导时间但轨迹首末点缺 ts → 明确拒绝，不落库 */
     @Test
     void submit_missingPointTsForDerivation_rejected() {
-        when(sportRecordMapper.selectByRequestId("req-1")).thenReturn(null);
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
         RecordSubmitDTO req = dto(1, 1);
         req.setStartTime(null);
         req.setEndTime(null);
@@ -902,164 +873,177 @@ class SportRecordServiceTest {
         assertEquals(ResultCode.RECORD_NOT_FOUND.getCode(), e.getCode());
     }
 
-    // ==================== 申诉 / 查询 ====================
-
-    /** 提交申诉成功：REJECTED 记录建单 → 乐观锁迁移 APPEALING → 返回申诉单 */
     @Test
-    void appeal_success_createsAndTransitions() {
+    void statusCallback_commitsEffectiveVersionWithoutAcceptingIllegalJump() {
         SportRecord record = new SportRecord();
-        record.setId(5L);
-        record.setUserId(200L);
-        record.setStatus(RecordStatus.REJECTED.getCode());
-        record.setVersion(3);
-        when(sportRecordMapper.selectById(5L)).thenReturn(record);
-        AppealDTO appeal = new AppealDTO();
-        appeal.setId(9L);
-        when(verifyApi.createAppeal(any(com.sportverify.api.verify.dto.AppealCreateDTO.class)))
-                .thenReturn(com.sportverify.common.result.Result.success(appeal));
-        when(sportRecordMapper.updateStatus(5L, RecordStatus.REJECTED.getCode(),
-                RecordStatus.APPEALING.getCode(), 3)).thenReturn(1);
+        record.setId(1L);
+        record.setUserId(100L);
+        int verifying = RecordStatus.VERIFYING.getCode();
+        int passed = RecordStatus.PASSED.getCode();
+        record.setStatus(verifying);
+        when(sportRecordMapper.selectById(1L)).thenReturn(record);
+        when(sportRecordMapper.applyInitialVerdict(new StatusCallbackDTO(1L, verifying, passed, 2))).thenReturn(1);
 
-        AppealDTO out = service.appeal(5L, 200L, "理由");
+        assertThrows(BizException.class, () -> service.statusCallback(new StatusCallbackDTO(
+                1L, verifying, RecordStatus.RE_PASSED.getCode(), 2)));
+        verifyNoInteractions(recordOutbox);
 
-        assertEquals(appeal, out);
-        // userId 以记录归属人为准（200L），而非入参 200L（归属对齐，TASK-204）
-        verify(verifyApi).createAppeal(eq(new com.sportverify.api.verify.dto.AppealCreateDTO(5L, 200L, "理由")));
+        service.statusCallback(new StatusCallbackDTO(1L, verifying, passed, 2));
+        verify(recordOutbox).appendStatus(1L, 100L, 3, passed);
     }
 
-    /** 红 R4a：appeal caller 非空且非记录归属人（record.userId=200L）→ FORBIDDEN，不建单不迁移 */
+    @Test
+    void statusCallback_keepsMeasuredZeroSeparateFromSubmittedDistance() {
+        SportRecord record = new SportRecord();
+        record.setUserId(100L);
+        int verifying = RecordStatus.VERIFYING.getCode();
+        int passed = RecordStatus.PASSED.getCode();
+        record.setStatus(verifying);
+        record.setDistance(new BigDecimal("99.00"));
+        BigDecimal zero = new BigDecimal("0.00");
+        when(sportRecordMapper.selectById(1L)).thenReturn(record);
+        when(sportRecordMapper.applyInitialVerdict(new StatusCallbackDTO(1L, verifying, passed, 2, zero))).thenReturn(1);
+
+        service.statusCallback(new StatusCallbackDTO(1L, verifying, passed, 2, zero));
+
+        verify(sportRecordMapper).applyInitialVerdict(new StatusCallbackDTO(1L, verifying, passed, 2, zero));
+        verify(recordOutbox).appendStatus(1L, 100L, 3, passed);
+    }
+
+    // ==================== 申诉 / 查询 ====================
+
+    @Test
+    void appeal_recordsAcceptanceBeforeCreatingReviewCase() {
+        SportRecord record = rejectedAppealableRecord();
+        when(sportRecordMapper.selectByIdForUpdate(5L)).thenReturn(record);
+        when(sportRecordMapper.openAppeal(5L, 3, 4, 3, "理由", 14)).thenReturn(1);
+        AppealDTO appeal = new AppealDTO();
+        appeal.setId(9L);
+        AppealCreateDTO request = new AppealCreateDTO(5L, 200L, "理由");
+        when(verifyApi.createAppeal(request)).thenReturn(Result.success(appeal));
+
+        assertEquals(appeal, service.appeal(5L, 200L, "理由"));
+
+        var sequence = inOrder(sportRecordMapper, recordOutbox, verifyApi);
+        sequence.verify(sportRecordMapper).selectByIdForUpdate(5L);
+        sequence.verify(sportRecordMapper).openAppeal(5L, 3, 4, 3, "理由", 14);
+        sequence.verify(recordOutbox).appendAppealCreation(5L, 200L, 4);
+        sequence.verify(verifyApi).createAppeal(request);
+    }
+
+    @Test
+    void appeal_atOrAfterDeadline_rejectsBeforeCreatingAppeal() {
+        when(sportRecordMapper.selectByIdForUpdate(5L)).thenReturn(rejectedAppealableRecord());
+
+        BizException e = assertThrows(BizException.class, () -> service.appeal(5L, 200L, "理由"));
+
+        assertEquals(ResultCode.RECORD_STATUS_INVALID.getCode(), e.getCode());
+        assertTrue(e.getMessage().contains("申诉期限已截止"));
+        verify(sportRecordMapper).openAppeal(5L, 3, 4, 3, "理由", 14);
+        verifyNoInteractions(recordOutbox, verifyApi);
+    }
+
     @Test
     void appeal_callerMismatch_throwsForbidden() {
-        SportRecord record = new SportRecord();
-        record.setId(5L);
-        record.setUserId(200L);
-        record.setStatus(RecordStatus.REJECTED.getCode());
-        when(sportRecordMapper.selectById(5L)).thenReturn(record);
+        when(sportRecordMapper.selectByIdForUpdate(5L)).thenReturn(rejectedAppealableRecord());
 
         BizException e = assertThrows(BizException.class, () -> service.appeal(5L, 100L, "理由"));
 
         assertEquals(ResultCode.FORBIDDEN.getCode(), e.getCode());
-        verify(verifyApi, never()).createAppeal(any());
-        verify(sportRecordMapper, never()).updateStatus(anyLong(), anyInt(), anyInt(), anyInt());
+        verifyNoInteractions(recordOutbox, verifyApi);
     }
 
-    /** 绿 R4b：appeal caller == 记录归属人 → 成功（createAppeal 以 200L 为权威） */
     @Test
-    void appeal_callerIsOwner_passes() {
-        SportRecord record = new SportRecord();
-        record.setId(5L);
-        record.setUserId(200L);
-        record.setStatus(RecordStatus.REJECTED.getCode());
-        record.setVersion(3);
-        when(sportRecordMapper.selectById(5L)).thenReturn(record);
-        AppealDTO appeal = new AppealDTO();
-        appeal.setId(9L);
-        when(verifyApi.createAppeal(any(com.sportverify.api.verify.dto.AppealCreateDTO.class)))
-                .thenReturn(com.sportverify.common.result.Result.success(appeal));
-        when(sportRecordMapper.updateStatus(5L, RecordStatus.REJECTED.getCode(),
-                RecordStatus.APPEALING.getCode(), 3)).thenReturn(1);
+    void appeal_callerNull_usesRecordOwner() {
+        when(sportRecordMapper.selectByIdForUpdate(5L)).thenReturn(rejectedAppealableRecord());
+        when(sportRecordMapper.openAppeal(5L, 3, 4, 3, "理由", 14)).thenReturn(1);
+        when(verifyApi.createAppeal(any())).thenReturn(Result.success(new AppealDTO()));
 
-        AppealDTO out = service.appeal(5L, 200L, "理由");
+        service.appeal(5L, null, "理由");
 
-        assertEquals(appeal, out);
-        verify(verifyApi).createAppeal(eq(new com.sportverify.api.verify.dto.AppealCreateDTO(5L, 200L, "理由")));
+        verify(verifyApi).createAppeal(new AppealCreateDTO(5L, 200L, "理由"));
     }
 
-    /** 绿 R4c：appeal caller 为 null（鉴权关闭降级）→ 放行 */
-    @Test
-    void appeal_callerNull_degradeAllowed() {
-        SportRecord record = new SportRecord();
-        record.setId(5L);
-        record.setUserId(200L);
-        record.setStatus(RecordStatus.REJECTED.getCode());
-        record.setVersion(0);
-        when(sportRecordMapper.selectById(5L)).thenReturn(record);
-        AppealDTO appeal = new AppealDTO();
-        when(verifyApi.createAppeal(any())).thenReturn(com.sportverify.common.result.Result.success(appeal));
-        when(sportRecordMapper.updateStatus(5L, RecordStatus.REJECTED.getCode(),
-                RecordStatus.APPEALING.getCode(), record.getVersion())).thenReturn(1);
-
-        AppealDTO out = service.appeal(5L, null, "理由");
-
-        assertEquals(appeal, out);
-    }
-
-    /** 提交申诉：非 REJECTED 记录 → 3003 */
     @Test
     void appeal_notRejected_throws() {
-        SportRecord record = new SportRecord();
-        record.setId(5L);
+        SportRecord record = rejectedAppealableRecord();
         record.setStatus(RecordStatus.PASSED.getCode());
-        when(sportRecordMapper.selectById(5L)).thenReturn(record);
+        when(sportRecordMapper.selectByIdForUpdate(5L)).thenReturn(record);
 
         BizException e = assertThrows(BizException.class, () -> service.appeal(5L, null, "理由"));
         assertEquals(ResultCode.RECORD_STATUS_INVALID.getCode(), e.getCode());
+        verifyNoInteractions(recordOutbox, verifyApi);
     }
 
-    /** 提交申诉：记录不存在 → 3001 */
     @Test
     void appeal_recordNotFound_throws() {
-        when(sportRecordMapper.selectById(5L)).thenReturn(null);
-
         BizException e = assertThrows(BizException.class, () -> service.appeal(5L, null, "理由"));
         assertEquals(ResultCode.RECORD_NOT_FOUND.getCode(), e.getCode());
+        verifyNoInteractions(recordOutbox, verifyApi);
     }
 
-    /** 提交申诉：建单失败（verify 不可用）→ 4001 */
     @Test
-    void appeal_verifyUnavailable_throws() {
-        SportRecord record = new SportRecord();
-        record.setId(5L);
-        record.setUserId(200L);
-        record.setStatus(RecordStatus.REJECTED.getCode());
-        when(sportRecordMapper.selectById(5L)).thenReturn(record);
-        when(verifyApi.createAppeal(any())).thenReturn(new com.sportverify.common.result.Result<>(
-                ResultCode.VERIFY_SERVICE_UNAVAILABLE.getCode(), "不可用", null));
-
-        BizException e = assertThrows(BizException.class, () -> service.appeal(5L, 200L, "理由"));
-        assertEquals(ResultCode.VERIFY_SERVICE_UNAVAILABLE.getCode(), e.getCode());
-    }
-
-    /** 提交申诉：迁移影响 0 行但已 APPEALING（并发重复）→ 幂等成功 */
-    @Test
-    void appeal_concurrentAlreadyAppealing_idempotent() {
-        SportRecord record = new SportRecord();
-        record.setId(5L);
-        record.setUserId(200L);
-        record.setStatus(RecordStatus.REJECTED.getCode());
-        when(sportRecordMapper.selectById(5L)).thenReturn(record);
-        AppealDTO appeal = new AppealDTO();
-        when(verifyApi.createAppeal(any())).thenReturn(com.sportverify.common.result.Result.success(appeal));
-        when(sportRecordMapper.updateStatus(5L, RecordStatus.REJECTED.getCode(),
-                RecordStatus.APPEALING.getCode(), 0)).thenReturn(0);
-        SportRecord cur = new SportRecord();
-        cur.setId(5L);
-        cur.setStatus(RecordStatus.APPEALING.getCode());
-        when(sportRecordMapper.selectById(5L)).thenReturn(record, cur);
+    void appeal_verifyUnavailable_returnsDurableAcceptance() {
+        when(sportRecordMapper.selectByIdForUpdate(5L)).thenReturn(rejectedAppealableRecord());
+        when(sportRecordMapper.openAppeal(5L, 3, 4, 3, "理由", 14)).thenReturn(1);
+        when(verifyApi.createAppeal(any())).thenThrow(
+                new BizException(ResultCode.VERIFY_SERVICE_UNAVAILABLE));
 
         AppealDTO out = service.appeal(5L, 200L, "理由");
 
-        assertEquals(appeal, out);
+        assertEquals(5L, out.getRecordId());
+        assertNull(out.getId());
+        assertEquals(0, out.getStatus());
+        verify(recordOutbox).appendAppealCreation(5L, 200L, 4);
     }
 
-    /** 提交申诉：迁移影响 0 行且当前非 APPEALING → 并发冲突 3003 */
     @Test
-    void appeal_concurrentMigrationFailed_throws() {
+    void appeal_retryPreservesOriginalReasonAndDoesNotEnqueueAgain() {
+        SportRecord record = rejectedAppealableRecord();
+        record.setStatus(RecordStatus.APPEALING.getCode());
+        record.setAppealReason("首次理由");
+        when(sportRecordMapper.selectByIdForUpdate(5L)).thenReturn(record);
+        AppealDTO appeal = new AppealDTO();
+        appeal.setId(9L);
+        when(verifyApi.createAppeal(new AppealCreateDTO(5L, 200L, "首次理由")))
+                .thenReturn(Result.success(appeal));
+
+        assertEquals(appeal, service.appeal(5L, 200L, "新理由"));
+        verifyNoInteractions(recordOutbox);
+    }
+
+    @Test
+    void appeal_outboxFailureDoesNotCallVerify() {
+        when(sportRecordMapper.selectByIdForUpdate(5L)).thenReturn(rejectedAppealableRecord());
+        when(sportRecordMapper.openAppeal(5L, 3, 4, 3, "理由", 14)).thenReturn(1);
+        doThrow(new IllegalStateException("数据库异常"))
+                .when(recordOutbox).appendAppealCreation(5L, 200L, 4);
+
+        assertThrows(IllegalStateException.class, () -> service.appeal(5L, 200L, "理由"));
+
+        verifyNoInteractions(verifyApi);
+    }
+
+    private SportRecord rejectedAppealableRecord() {
         SportRecord record = new SportRecord();
         record.setId(5L);
         record.setUserId(200L);
         record.setStatus(RecordStatus.REJECTED.getCode());
-        when(sportRecordMapper.selectById(5L)).thenReturn(record);
-        AppealDTO appeal = new AppealDTO();
-        when(verifyApi.createAppeal(any())).thenReturn(com.sportverify.common.result.Result.success(appeal));
-        when(sportRecordMapper.updateStatus(anyLong(), anyInt(), anyInt(), anyInt())).thenReturn(0);
-        SportRecord stillRejected = new SportRecord();
-        stillRejected.setId(5L);
-        stillRejected.setStatus(RecordStatus.REJECTED.getCode());
-        when(sportRecordMapper.selectById(5L)).thenReturn(record, stillRejected);
+        record.setArchived(0);
+        record.setVersion(3);
+        return record;
+    }
 
-        BizException e = assertThrows(BizException.class, () -> service.appeal(5L, 200L, "理由"));
+    @Test
+    void deleteRecord_appealingPreservesRecordAndReviewCase() {
+        SportRecord record = rejectedAppealableRecord();
+        record.setStatus(RecordStatus.APPEALING.getCode());
+        when(sportRecordMapper.selectByIdForUpdate(5L)).thenReturn(record);
+
+        BizException e = assertThrows(BizException.class, () -> service.deleteRecord(200L, 5L));
+
         assertEquals(ResultCode.RECORD_STATUS_INVALID.getCode(), e.getCode());
+        verifyNoInteractions(trackPointMapper, trackPointArchiveMapper, recordOutbox);
     }
 
     /** 查询判定结果：记录存在 → 经可见性门（owner 放行）透传 verify-api 结果 */
@@ -1967,11 +1951,12 @@ class SportRecordServiceTest {
             SportRecord record = new SportRecord();
             record.setId(1L);
             record.setUserId(100L);
-            record.setVisibility(0);
-            when(m.selectById(1L)).thenReturn(record);
+            record.setVisibility((vis + 1) % 3);
+            record.setVersion(0);
+            when(m.selectByIdForUpdate(1L)).thenReturn(record);
             when(m.update(any(), any())).thenReturn(1);
             SportRecordService svc = new SportRecordService(m, trackPointMapper, trackPointArchiveMapper,
-                    recordEventProducer, verifyApi, verifyDegradeService, userApi);
+                    recordOutbox, verifyApi, userApi);
 
             SportRecordDTO out = svc.updateVisibility(100L, 1L, vis);
 
@@ -2006,22 +1991,23 @@ class SportRecordServiceTest {
         stale.setStatus(RecordStatus.VERIFYING.getCode());
         stale.setVersion(1);
         stale.setVisibility(0);
-        when(sportRecordMapper.selectById(7L)).thenReturn(stale);
+        when(sportRecordMapper.selectByIdForUpdate(7L)).thenReturn(stale);
         when(sportRecordMapper.update(any(), any())).thenReturn(1);
 
         SportRecordDTO out = service.updateVisibility(100L, 7L, 1);
 
         assertEquals(Integer.valueOf(1), out.getVisibility());
-        // 实体旧快照零改动：status/version 停留在读数，可见性新值仅经单列 UPDATE 落库
+        // 状态保持现值，版本原子递增，并追加独立的可见性事件。
         assertEquals(RecordStatus.VERIFYING.getCode(), stale.getStatus());
-        assertEquals(Integer.valueOf(1), stale.getVersion());
-        assertEquals(Integer.valueOf(0), stale.getVisibility());
+        assertEquals(Integer.valueOf(2), stale.getVersion());
+        assertEquals(Integer.valueOf(1), stale.getVisibility());
+        verify(recordOutbox).appendVisibility(7L, 100L, 2, RecordStatus.VERIFYING.getCode());
         ArgumentCaptor<LambdaUpdateWrapper> captor = ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
         verify(sportRecordMapper).update(isNull(), captor.capture());
         String sqlSet = captor.getValue().getSqlSet();
         assertTrue(sqlSet.contains("visibility="), "SET 列必须是 visibility 单列：" + sqlSet);
         assertFalse(sqlSet.contains("status"), "SET 列不得含 status（旧快照不得覆盖状态机字段）：" + sqlSet);
-        assertFalse(sqlSet.contains("version"), "SET 列不得含 version（乐观锁版本不得被旧快照回退）：" + sqlSet);
+        assertTrue(sqlSet.contains("version = version + 1"), "版本只允许原子递增");
         verify(sportRecordMapper, never()).updateById(any(SportRecord.class));
     }
 
@@ -2031,7 +2017,7 @@ class SportRecordServiceTest {
         SportRecord record = new SportRecord();
         record.setId(1L);
         record.setUserId(100L);
-        when(sportRecordMapper.selectById(1L)).thenReturn(record);
+        when(sportRecordMapper.selectByIdForUpdate(1L)).thenReturn(record);
 
         BizException e = assertThrows(BizException.class, () -> service.updateVisibility(999L, 1L, 1));
         assertEquals(ResultCode.FORBIDDEN.getCode(), e.getCode());
@@ -2054,7 +2040,7 @@ class SportRecordServiceTest {
     /** B29 红：记录不存在 → 3001 */
     @Test
     void updateVisibility_notFound_throws() {
-        when(sportRecordMapper.selectById(1L)).thenReturn(null);
+        when(sportRecordMapper.selectByIdForUpdate(1L)).thenReturn(null);
         BizException e = assertThrows(BizException.class, () -> service.updateVisibility(100L, 1L, 1));
         assertEquals(ResultCode.RECORD_NOT_FOUND.getCode(), e.getCode());
     }
@@ -2167,24 +2153,24 @@ class SportRecordServiceTest {
         verify(trackPointMapper, never()).selectPage(any(Page.class), any());
     }
 
-    /** 判定聚合契约恒热判别式：即便 archived=1，getRecordWithPoints 也恒查热表（归档 mapper 零交互） */
+    /** 内部快照按当前标志读取归档轨迹，保留重查已核验记录的能力。 */
     @Test
-    void getRecordWithPoints_alwaysReadsHotTable() {
+    void getRecordWithPoints_readsArchivedTrajectoryWhenFlagged() {
         SportRecord record = new SportRecord();
         record.setId(1L);
         record.setUserId(100L);
         record.setStatus(RecordStatus.PASSED.getCode());
         record.setArchived(1);
         when(sportRecordMapper.selectById(1L)).thenReturn(record);
-        TrackPoint tp = new TrackPoint();
+        TrackPointArchive tp = new TrackPointArchive();
         tp.setSeq(1);
-        when(trackPointMapper.selectList(any())).thenReturn(List.of(tp));
+        when(trackPointArchiveMapper.selectList(any())).thenReturn(List.of(tp));
 
         RecordWithPointsDTO out = service.getRecordWithPoints(1L);
 
         assertEquals(1, out.getPoints().size());
-        verify(trackPointMapper).selectList(any());
-        verifyNoInteractions(trackPointArchiveMapper);
+        verify(trackPointArchiveMapper).selectList(any());
+        verifyNoInteractions(trackPointMapper);
     }
 
     /** 申诉防线判别式：可申诉终态（REJECTED）但 archived=1 → 3003，状态机不迁移、不建申诉单 */
@@ -2195,12 +2181,11 @@ class SportRecordServiceTest {
         record.setUserId(200L);
         record.setStatus(RecordStatus.REJECTED.getCode());
         record.setArchived(1);
-        when(sportRecordMapper.selectById(5L)).thenReturn(record);
+        when(sportRecordMapper.selectByIdForUpdate(5L)).thenReturn(record);
 
         BizException e = assertThrows(BizException.class, () -> service.appeal(5L, 200L, "理由"));
         assertEquals(ResultCode.RECORD_STATUS_INVALID.getCode(), e.getCode());
-        verify(sportRecordMapper, never()).updateStatus(anyLong(), anyInt(), anyInt(), anyInt());
-        verify(verifyApi, never()).createAppeal(any());
+        verifyNoInteractions(recordOutbox, verifyApi);
     }
 
     // ==================== 连续打卡（TASK-220） ====================
@@ -2312,47 +2297,44 @@ class SportRecordServiceTest {
      * R1/R2 判别式（TASK-232 SQL 聚合下推 + TASK-235 时间口径对齐）——全量指标由单行聚合查询承担、
      * 日粒度由 COALESCE(start_time, created_at) 活动时间窗投影承担，不再把该用户全部记录拉到 JVM：
      * (a) 聚合入参恰为 user_id=200 与通过终态码集 {PASSED(2), RE_PASSED(5)}（与 RecordStatus 枚举同源）；
-     * (b) 窗口入参恰为 user_id=200 与 COALESCE(start_time, created_at) >= today-29 00:00
+     * (b) 窗口按本人、通过终态与 COALESCE(start_time, created_at) >= today-29 00:00 查询
      *     （TASK-235：窗口下界由 created_at 改为活动时间口径，与 TASK-234 目标服务统一，
      *     离线补传/跨零点上传记录按运动时间归日；时间窗收窄，窗口外行不进日粒度）；
      * (c) 下推判别式：全量指标由 selectAggByUserId 恰一次承担，日粒度仅窗口收窄投影
      *     （不再全量拉取；selectList 只投影窗口行）；
-     * (d) totalCount/totalDistance/passCount/passRate 为全量口径（含窗口外记录）；
-     * (e) dailyDistances 恒 30 键且升序，窗口内按自然日汇总（同日多条累加）、无记录日补 0；
+     * (d) totalCount/totalDistance/passCount/passRate 覆盖历史窗口，里程只计通过终态；
+     * (e) dailyDistances 恒 30 键且升序，优先累计核定距离，历史空值回退申报值，核定零值保留；
      * (f) 防御性：投影行时间锚点（start_time/created_at 均 null）为 null 时跳过，不抛 NPE。
      */
     @Test
     @SuppressWarnings("unchecked")
-    void myStats_aggregatesAllRecordsAndDailyWindow() {
+    void myStats_countsAllRecordsAndAggregatesPassedDistance() {
         TableInfoHelper.initTableInfo(
                 new MapperBuilderAssistant(new MybatisConfiguration(), ""), SportRecord.class);
         LocalDate today = LocalDate.now();
         SportRecord passedToday = statsRow(RecordStatus.PASSED.getCode(), "3.5", today.atTime(7, 0));
+        passedToday.setVerifiedDistanceKm(new BigDecimal("2.25"));
         SportRecord rePassedToday = statsRow(RecordStatus.RE_PASSED.getCode(), "1.5", today.atTime(20, 0));
-        SportRecord rejectedToday = statsRow(RecordStatus.REJECTED.getCode(), "2.0", today.atTime(9, 0));
         SportRecord passedYesterday = statsRow(RecordStatus.PASSED.getCode(), "4.0", today.minusDays(1).atTime(8, 0));
+        passedYesterday.setVerifiedDistanceKm(BigDecimal.ZERO);
         SportRecord windowEdge = statsRow(RecordStatus.PASSED.getCode(), "5.0", today.minusDays(29).atTime(8, 0));
-        SportRecord nullDistance = statsRow(RecordStatus.VERIFYING.getCode(), null, today.atTime(10, 0));
 
-        // 全量指标：DB 端单行聚合结果（覆盖全量 8 条，含窗口外 2 条；null 距离不计入 SUM）
         RecordAggDTO agg = new RecordAggDTO();
         agg.setTotalCount(8L);
-        agg.setTotalDistance(new BigDecimal("22.00"));
+        agg.setTotalDistance(new BigDecimal("14.75"));
         agg.setPassCount(5L);
         when(sportRecordMapper.selectAggByUserId(any(), any())).thenReturn(agg);
 
         // 近 30 天窗口投影（服务端按 COALESCE(start_time, created_at) >= windowStart 排除窗口外行；
         // 时间锚点缺失（start_time 与 created_at 均 null）的行必须被跳过）
-        SportRecord noAnchorRow = statsRow(RecordStatus.PASSED.getCode(), "9.9", null);
+        SportRecord noAnchorRow = statsRow(RecordStatus.PASSED.getCode(), "6.0", null);
         when(sportRecordMapper.selectList(any()))
-                .thenReturn(List.of(passedToday, rePassedToday, rejectedToday,
-                        passedYesterday, windowEdge, nullDistance, noAnchorRow));
+                .thenReturn(List.of(passedToday, rePassedToday, passedYesterday, windowEdge, noAnchorRow));
 
         MyStatsDTO out = service.myStats(200L);
 
         assertEquals(8L, out.getTotalCount(), "totalCount 取 DB 单行聚合（覆盖全量记录，含窗口外）");
-        assertEquals(new BigDecimal("22.00"), out.getTotalDistance(),
-                "totalDistance 取 DB 单行聚合：3.5+1.5+2+4+5+6+null(0)");
+        assertEquals(new BigDecimal("14.75"), out.getTotalDistance(), "总里程取数据库单行聚合结果");
         assertEquals(5L, out.getPassCount(), "passCount 取 DB 端 CASE 聚合：仅 PASSED×4 + RE_PASSED×1");
         assertEquals("62.5%", out.getPassRate(), "5/8 = 62.5%（一位小数）");
 
@@ -2360,9 +2342,9 @@ class SportRecordServiceTest {
         assertEquals(30, daily.size(), "近 30 天窗口恒 30 键");
         assertEquals(today.minusDays(29).toString(), daily.keySet().iterator().next(), "键按日期升序");
         assertEquals(today.toString(), new java.util.ArrayList<>(daily.keySet()).get(29), "窗口右端为今日");
-        assertEquals(new BigDecimal("7.00"), daily.get(today.toString()),
-                "同日多条累加：3.5+1.5+2.0=7.00（日粒度覆盖全部状态，含 REJECTED）");
-        assertEquals(new BigDecimal("4.00"), daily.get(today.minusDays(1).toString()));
+        assertEquals(new BigDecimal("3.75"), daily.get(today.toString()),
+                "同日累加初审核定值 2.25 与历史复审申报回退值 1.5");
+        assertEquals(new BigDecimal("0.00"), daily.get(today.minusDays(1).toString()), "核定 0 保留");
         assertEquals(new BigDecimal("5.00"), daily.get(today.minusDays(29).toString()));
         assertEquals(new BigDecimal("0.00"), daily.get(today.minusDays(2).toString()), "无记录日补 0");
         assertNull(daily.get(today.minusDays(30).toString()), "窗口外记录不进日粒度（仍计入总量）");
@@ -2379,11 +2361,14 @@ class SportRecordServiceTest {
         verify(sportRecordMapper).selectList(windowCaptor.capture());
         String windowSegment = windowCaptor.getValue().getSqlSegment();
         assertTrue(windowSegment.contains("user_id ="), "日粒度窗口必须按归属人过滤：" + windowSegment);
+        assertTrue(windowSegment.contains("status IN"), "日粒度只查询通过终态：" + windowSegment);
+        assertTrue(windowCaptor.getValue().getSqlSelect().contains("verified_distance_km"), "日粒度投影核定距离");
         assertTrue(windowSegment.contains("COALESCE"),
                 "窗口下界必须按活动时间口径（COALESCE(start_time, created_at)）：" + windowSegment);
         assertTrue(windowSegment.contains("start_time"), "窗口下界必须读 start_time：" + windowSegment);
         assertTrue(windowSegment.contains("created_at"), "窗口下界必须回退 created_at：" + windowSegment);
         java.util.Collection<Object> windowParams = windowCaptor.getValue().getParamNameValuePairs().values();
+        assertTrue(windowParams.containsAll(statusCaptor.getValue()), "日粒度与全量统计使用相同的通过终态");
         assertTrue(windowParams.contains(today.minusDays(29).atStartOfDay()),
                 "窗口下界参数 = 今日-29 00:00（30 键窗口起点），实测=" + windowParams);
 
@@ -2495,7 +2480,8 @@ class SportRecordServiceTest {
         SportRecord record = new SportRecord();
         record.setId(100L);
         record.setUserId(200L);
-        when(sportRecordMapper.selectById(100L)).thenReturn(record);
+        record.setVersion(0);
+        when(sportRecordMapper.selectByIdForUpdate(100L)).thenReturn(record);
 
         inTx(() -> service.deleteRecord(200L, 100L), true);
 
@@ -2530,7 +2516,8 @@ class SportRecordServiceTest {
         SportRecord record = new SportRecord();
         record.setId(100L);
         record.setUserId(200L);
-        when(sportRecordMapper.selectById(100L)).thenReturn(record);
+        record.setVersion(0);
+        when(sportRecordMapper.selectByIdForUpdate(100L)).thenReturn(record);
 
         BizException e = assertThrows(BizException.class,
                 () -> service.deleteRecord(999L, 100L));
@@ -2547,7 +2534,7 @@ class SportRecordServiceTest {
     /** R1: 不存在抛 3001 RECORD_NOT_FOUND，零 DB 删除 */
     @Test
     void deleteRecord_notFoundWhenRecordDoesNotExist() {
-        when(sportRecordMapper.selectById(100L)).thenReturn(null);
+        when(sportRecordMapper.selectByIdForUpdate(100L)).thenReturn(null);
 
         BizException e = assertThrows(BizException.class,
                 () -> service.deleteRecord(200L, 100L));
@@ -2574,7 +2561,8 @@ class SportRecordServiceTest {
         SportRecord record = new SportRecord();
         record.setId(100L);
         record.setUserId(200L);
-        when(sportRecordMapper.selectById(100L)).thenReturn(record);
+        record.setVersion(0);
+        when(sportRecordMapper.selectByIdForUpdate(100L)).thenReturn(record);
         org.mockito.Mockito.doThrow(new RuntimeException("Redis connection error"))
                 .when(recordLikeService).cleanupCache(100L);
 
@@ -2595,7 +2583,8 @@ class SportRecordServiceTest {
         SportRecord record = new SportRecord();
         record.setId(100L);
         record.setUserId(200L);
-        when(sportRecordMapper.selectById(100L)).thenReturn(record);
+        record.setVersion(0);
+        when(sportRecordMapper.selectByIdForUpdate(100L)).thenReturn(record);
 
         inTx(() -> service.deleteRecord(200L, 100L), false);
 
@@ -2609,7 +2598,8 @@ class SportRecordServiceTest {
         SportRecord record = new SportRecord();
         record.setId(100L);
         record.setUserId(200L);
-        when(sportRecordMapper.selectById(100L)).thenReturn(record);
+        record.setVersion(0);
+        when(sportRecordMapper.selectByIdForUpdate(100L)).thenReturn(record);
 
         inTx(() -> service.deleteRecord(200L, 100L), true);
 
@@ -2625,7 +2615,8 @@ class SportRecordServiceTest {
         SportRecord record = new SportRecord();
         record.setId(100L);
         record.setUserId(200L);
-        when(sportRecordMapper.selectById(100L)).thenReturn(record);
+        record.setVersion(0);
+        when(sportRecordMapper.selectByIdForUpdate(100L)).thenReturn(record);
         doThrow(new BizException(ResultCode.LEADERBOARD_SERVICE_UNAVAILABLE, "榜单服务不可用：rollbackContribution"))
                 .when(leaderboardApi).rollbackContribution(100L);
 
@@ -2644,7 +2635,8 @@ class SportRecordServiceTest {
         SportRecord record = new SportRecord();
         record.setId(100L);
         record.setUserId(200L);
-        when(sportRecordMapper.selectById(100L)).thenReturn(record);
+        record.setVersion(0);
+        when(sportRecordMapper.selectByIdForUpdate(100L)).thenReturn(record);
         doThrow(new RuntimeException("connection reset")).when(leaderboardApi).rollbackContribution(100L);
 
         inTx(() -> service.deleteRecord(200L, 100L), true);
@@ -2660,7 +2652,8 @@ class SportRecordServiceTest {
         SportRecord record = new SportRecord();
         record.setId(100L);
         record.setUserId(200L);
-        when(sportRecordMapper.selectById(100L)).thenReturn(record);
+        record.setVersion(0);
+        when(sportRecordMapper.selectByIdForUpdate(100L)).thenReturn(record);
 
         service.deleteRecord(200L, 100L);
 

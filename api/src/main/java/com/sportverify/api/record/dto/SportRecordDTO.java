@@ -38,6 +38,15 @@ public class SportRecordDTO implements Serializable {
     /** 距离（公里） */
     private BigDecimal distance;
 
+    /** 核定距离（公里）。历史数据或未完成核验时为空。 */
+    private BigDecimal verifiedDistanceKm;
+
+    private Integer verifiedDurationSeconds;
+
+    private BigDecimal validCoverageRatio;
+
+    private LocalDateTime initialVerdictVisibleAt;
+
     /** 时长（秒） */
     private Integer duration;
 

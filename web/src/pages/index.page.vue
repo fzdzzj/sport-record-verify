@@ -32,7 +32,7 @@
           <div class="grid grid-cols-4 gap-4 mb-4">
             <div class="rounded border border-gray-200 p-4 text-center">
               <div class="text-2xl font-semibold">{{ totalDistance }}</div>
-              <div class="text-xs text-gray-500 mt-1">总里程 (km)</div>
+              <div class="text-xs text-gray-500 mt-1" title="优先统计核定里程，旧记录缺少核定值时使用申报里程">通过记录累计里程 (km)</div>
             </div>
             <div class="rounded border border-gray-200 p-4 text-center">
               <div class="text-2xl font-semibold">{{ totalCount }}</div>
@@ -48,7 +48,7 @@
             </div>
           </div>
 
-          <div class="mb-1 text-sm text-gray-600">近 30 天每日里程（km）</div>
+          <div class="mb-1 text-sm text-gray-600">近 30 天通过记录里程（km）</div>
           <div v-if="hasDailyActivity" class="flex items-end h-24 gap-0.5 border-b border-gray-200 mb-4" aria-hidden="true">
             <div
               v-for="bar in dailyBars"
@@ -138,7 +138,7 @@
               <a-select-option :value="4">申诉中</a-select-option>
               <a-select-option :value="5">复审通过</a-select-option>
               <a-select-option :value="6">维持拒绝</a-select-option>
-              <a-select-option :value="7">人工审核</a-select-option>
+              <a-select-option :value="7">系统重试中</a-select-option>
             </a-select>
 
             <a-range-picker
@@ -253,7 +253,6 @@
           </div>
         </div>
       </a-card>
-      <!-- 每周运动智能周报（TASK-274 方向四）：跑量/环比/出勤/击败比例/恢复贴士 + 分享长图海报 -->
       <a-card title="📅 每周运动小结 (Weekly Digest)" class="mt-4">
         <div v-if="digestLoading" class="py-4 text-gray-500">加载周报中…</div>
         <a-alert v-else-if="digestError" type="warning" show-icon :message="digestError" />
@@ -261,21 +260,17 @@
           <div class="flex flex-wrap items-center gap-4 mb-3">
             <div>
               <div class="text-3xl font-semibold text-cyan-600">{{ digestKm }}</div>
-              <div class="text-xs text-gray-500 mt-1">
-                本周跑量 (km) · {{ digest.weekStartDate }} ~ {{ digest.weekEndDate }}
+              <div class="text-xs text-gray-500 mt-1" title="优先统计核定里程，旧记录缺少核定值时使用申报里程">
+                通过记录里程 (km) · {{ digest.weekStartDate }} ~ {{ digest.weekEndDate }}
               </div>
             </div>
-            <a-tag :color="growthLabel.color" class="text-sm px-3 py-1">{{ growthLabel.text }}</a-tag>
             <div class="text-sm text-gray-700">
-              🏃 {{ digest.workoutCount }} 次 · 🔥 {{ digest.totalCalories }} kcal ·
-              最佳配速 {{ digest.fastestPaceFormatted }} /km · 主修 {{ primaryTypeLabel }}
+              {{ digest.workoutCount }} 次有效运动 · 估算消耗 {{ digest.totalCalories }} kcal ·
+              最快单次均配速 {{ digest.fastestPaceFormatted }} /km · 主要项目 {{ primaryTypeLabel }}
             </div>
           </div>
           <div class="mb-2">
-            <div class="flex justify-between text-xs text-gray-500 mb-1">
-              <span>出勤 {{ digest.activeDays }} / 7 天</span>
-              <span>击败全站 {{ beatPct }}% 跑者</span>
-            </div>
+            <div class="text-xs text-gray-500 mb-1">活跃 {{ digest.activeDays }} / 7 天</div>
             <a-progress
               :percent="activeDaysPct"
               :show-info="false"
@@ -324,28 +319,25 @@
         class="rounded-xl p-5 text-white"
         style="background: linear-gradient(135deg, #0e7a7a 0%, #13c2c2 60%, #5cdbd3 100%)"
       >
-        <div class="text-sm opacity-90">🏃 每周运动智能周报</div>
+        <div class="text-sm opacity-90">每周运动小结</div>
         <div class="text-xs opacity-75 mb-4">{{ digest.weekStartDate }} ~ {{ digest.weekEndDate }}</div>
         <div class="text-5xl font-bold leading-none">{{ digestKm }}</div>
-        <div class="text-sm opacity-90 mt-1 mb-3">本周跑量 (km)</div>
-        <div class="inline-block bg-white/20 rounded-full px-3 py-1 text-sm mb-4">
-          {{ growthLabel.text }}
-        </div>
+        <div class="text-sm opacity-90 mt-1 mb-3">通过记录里程 (km)</div>
         <div class="grid grid-cols-2 gap-3 text-sm">
           <div class="bg-white/15 rounded-lg p-2">
             <div class="text-lg font-semibold">{{ digest.workoutCount }} 次</div>
-            <div class="text-xs opacity-80">出勤 {{ digest.activeDays }}/7 天</div>
+            <div class="text-xs opacity-80">活跃 {{ digest.activeDays }}/7 天</div>
           </div>
           <div class="bg-white/15 rounded-lg p-2">
             <div class="text-lg font-semibold">{{ digest.totalCalories }} kcal</div>
-            <div class="text-xs opacity-80">击败 {{ beatPct }}% 跑者</div>
+            <div class="text-xs opacity-80">估算消耗</div>
           </div>
         </div>
         <div class="bg-white/15 rounded-lg p-3 mt-3 text-xs leading-5">
           💡 {{ digest.recoveryAdvice }}
         </div>
         <div class="text-center text-xs opacity-75 mt-4">
-          运动记录校验平台 · 每周运动小结 · 主修 {{ primaryTypeLabel }}
+          主要项目 {{ primaryTypeLabel }}
         </div>
       </div>
       <p class="mt-2 text-xs text-gray-400">
@@ -403,7 +395,6 @@ import {
   getMyStats,
   getMyStreak,
   getWeeklyDigest,
-  getUserProfile,
   unwearBadge,
   upsertGoal,
   wearBadge,
@@ -426,7 +417,7 @@ function goLogin() { router.push('/login') }
 /** 记录轨迹查看入口：recordId 经路由 query 传给 record-detail 页 */
 function goTrack(id: number) { router.push({ path: '/record-detail', query: { id: String(id) } }) }
 
-/** 可判定/申诉状态（TASK-237）：校验中(1)/拒绝(3)/维持拒绝(6)/人工审核(7) → 操作列提供直达链接 */
+/** 可判定/申诉状态（TASK-237）：校验中(1)/拒绝(3)/维持拒绝(6)/系统重试中(7) → 操作列提供直达链接 */
 function canAppeal(status: number): boolean {
   return status === 1 || status === 3 || status === 6 || status === 7
 }
@@ -600,7 +591,7 @@ function formatBadgeTime(iso?: string): string {
   return iso ? String(iso).slice(0, 16).replace('T', ' ') : '—'
 }
 
-// ===== 每周运动智能周报（TASK-274 方向四） =====
+// ===== 每周运动小结 =====
 const digest = ref<WeeklyDigestDTO | null>(null)
 const digestLoading = ref(false)
 const digestError = ref('')
@@ -625,22 +616,8 @@ const digestKm = computed(() =>
   digest.value ? (Number(digest.value.totalDistanceMeters) / 1000).toFixed(2) : '0.00',
 )
 
-/** 环比标签：+15.2% ↗ 绿色 / -3.5% ↘ 灰色 / 持平 –；前一周无数据（1.0）呈 +100.0% ↗ */
-const growthLabel = computed<{ text: string; color: string }>(() => {
-  if (!digest.value) return { text: '--', color: 'default' }
-  const rate = Number(digest.value.distanceGrowthRate)
-  const pct = (rate * 100).toFixed(1)
-  if (rate > 0) return { text: `+${pct}% ↗`, color: 'green' }
-  if (rate < 0) return { text: `${pct}% ↘`, color: 'default' }
-  return { text: '持平 –', color: 'default' }
-})
-
 const activeDaysPct = computed(() =>
   digest.value ? Math.round((Number(digest.value.activeDays) / 7) * 100) : 0,
-)
-
-const beatPct = computed(() =>
-  digest.value ? Math.round(Number(digest.value.beatRatio) * 100) : 0,
 )
 
 const primaryTypeLabel = computed(() => {
@@ -652,26 +629,18 @@ const primaryTypeLabel = computed(() => {
 // ===== 我的跑团（TASK-275）：已入团展示名称/角色/成员数，未入团引导前往跑团广场 =====
 const myClub = ref<ClubDTO | null>(null)
 const myClubLoading = ref(false)
-const myRoleLabel = ref('')
+const myRoleLabel = computed(() => {
+  const role = myClub.value?.memberRole
+  return role === 'CAPTAIN' ? '团长' : role === 'MEMBER' ? '团员' : ''
+})
 
-/** 我的跑团加载（软错误口径与统计卡一致）：未入团 data 为 null；角色经个人资料 id 与 creatorId 判定 */
+/** 我的跑团接口同时提供当前成员角色。 */
 async function loadMyClub() {
   if (!authed.value) return
   myClubLoading.value = true
   try {
     const res = await getMyClub()
     myClub.value = res.data || null
-    myRoleLabel.value = ''
-    if (myClub.value) {
-      try {
-        const profile = await getUserProfile()
-        if (profile.data && myClub.value) {
-          myRoleLabel.value = profile.data.id === myClub.value.creatorId ? '团长' : '团员'
-        }
-      } catch {
-        myRoleLabel.value = ''
-      }
-    }
   } catch {
     myClub.value = null
   } finally {
@@ -786,7 +755,7 @@ function statusLabel(code: number): string {
     4: '申诉中',
     5: '复审通过',
     6: '维持拒绝',
-    7: '人工审核',
+    7: '系统重试中',
   }
   return m[code] || `UNKNOWN(${code})`
 }

@@ -41,4 +41,13 @@ public class MapMatchResultDTO implements Serializable {
 
     /** 请求原始点数 */
     private int totalPoints;
+
+    private Integer samplesWithNearbyRoad;
+
+    private String roadDatasetVersion;
+
+    public MapMatchResultDTO(double matchedRatio, double offRoadRatio, double avgOffRoadDistance,
+                             double maxOffRoadDistance, int sampledPoints, int totalPoints) {
+        this(matchedRatio, offRoadRatio, avgOffRoadDistance, maxOffRoadDistance, sampledPoints, totalPoints, null, null);
+    }
 }

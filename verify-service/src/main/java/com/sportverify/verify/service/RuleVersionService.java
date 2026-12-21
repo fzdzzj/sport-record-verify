@@ -72,14 +72,27 @@ public class RuleVersionService {
      * <p>userId 为空（历史数据无归属）时防御性走基线，不让灰度路由阻断判定。</p>
      */
     public VerifyProperties getActiveRulesForUser(Long userId) {
+        return selectRulesForUser(userId).properties();
+    }
+
+    public record Selection(String version, VerifyProperties properties) { }
+
+    public Selection selectRulesForUser(Long userId) {
         if (userId != null) {
             RuleVersion gray = cachedRoute(KEY_GRAY_ROUTE, ruleVersionMapper::selectSamplingGray);
             if (gray != null && gray.getGrayRatio() != null
                     && Math.floorMod(userId, 100) < gray.getGrayRatio()) {
-                return snapshotRules(gray);
+                return selectedSnapshot(gray);
             }
         }
-        return baselineRules();
+        RuleVersion active = cachedRoute(KEY_ACTIVE_ROUTE, ruleVersionMapper::selectActive);
+        return active == null ? new Selection("live-config", verifyProperties) : selectedSnapshot(active);
+    }
+
+    private Selection selectedSnapshot(RuleVersion version) {
+        VerifyProperties props = snapshotRules(version);
+        return props == verifyProperties ? new Selection("live-config:fallback", props)
+                : new Selection(version.getVersion(), props);
     }
 
     // ===== 版本生命周期（管理端：创建 → 调灰度/回滚 → 全量发布） =====

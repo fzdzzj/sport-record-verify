@@ -110,6 +110,7 @@ public class ClubService {
             // 并发窗口兜底：uk_user_club 撞键 = 已在其他跑团（创建/加入竞态）
             throw new BizException(ResultCode.FORBIDDEN, "已加入跑团，每人仅可创建或加入一个跑团");
         }
+        clubMemberMapper.openMembership(member);
         log.info("创建跑团成功：clubId={}, name={}, creator={}", club.getId(), name, caller);
         return buildClubDTOs(List.of(club)).get(0);
     }
@@ -189,10 +190,10 @@ public class ClubService {
         if (caller == null || clubId == null) {
             throw new IllegalArgumentException("caller 与 clubId 不能为空");
         }
+        RunningClub club = requireActiveClubForUpdate(clubId);
         if (findMembership(caller) != null) {
             throw new BizException(ResultCode.FORBIDDEN, "已加入跑团，每人仅可加入一个跑团");
         }
-        RunningClub club = requireActiveClub(clubId, "跑团不存在或已解散");
 
         ClubMember member = new ClubMember();
         member.setClubId(clubId);
@@ -205,6 +206,7 @@ public class ClubService {
             // 并发窗口兜底：uk_user_club 撞键 = 已在其他跑团
             throw new BizException(ResultCode.FORBIDDEN, "已加入跑团，每人仅可加入一个跑团");
         }
+        clubMemberMapper.openMembership(member);
         runningClubMapper.update(null, new LambdaUpdateWrapper<RunningClub>()
                 .eq(RunningClub::getId, clubId)
                 .setSql("member_count = member_count + 1"));
@@ -223,6 +225,7 @@ public class ClubService {
         if (caller == null || clubId == null) {
             throw new IllegalArgumentException("caller 与 clubId 不能为空");
         }
+        requireActiveClubForUpdate(clubId);
         ClubMember member = clubMemberMapper.selectOne(new LambdaQueryWrapper<ClubMember>()
                 .eq(ClubMember::getUserId, caller)
                 .eq(ClubMember::getClubId, clubId)
@@ -237,7 +240,7 @@ public class ClubService {
             if (others != null && others > 0) {
                 throw new BizException(ResultCode.FORBIDDEN, "团长需先移交团长职位或解散跑团后才能退出");
             }
-            clubMemberMapper.deleteById(member.getId());
+            removeMembership(member);
             runningClubMapper.update(null, new LambdaUpdateWrapper<RunningClub>()
                     .eq(RunningClub::getId, clubId)
                     .set(RunningClub::getStatus, RunningClub.STATUS_DISSOLVED)
@@ -246,12 +249,32 @@ public class ClubService {
             log.info("仅剩团长一人退团，跑团解散：clubId={}, captain={}", clubId, caller);
             return;
         }
-        clubMemberMapper.deleteById(member.getId());
+        removeMembership(member);
         runningClubMapper.update(null, new LambdaUpdateWrapper<RunningClub>()
                 .eq(RunningClub::getId, clubId)
                 .set(RunningClub::getUpdatedAt, LocalDateTime.now())
                 .setSql("member_count = member_count - 1"));
         log.info("退出跑团成功：clubId={}, userId={}", clubId, caller);
+    }
+
+    private void removeMembership(ClubMember member) {
+        clubMemberMapper.closeMembership(member.getId(), LocalDateTime.now());
+        clubMemberMapper.deleteById(member.getId());
+    }
+
+    public ClubDTO clubAt(Long userId, LocalDateTime activityTime) {
+        Long clubId = clubMemberMapper.clubAt(userId, activityTime);
+        if (clubId == null) {
+            return null;
+        }
+        RunningClub club = runningClubMapper.selectById(clubId);
+        if (club == null) {
+            throw new IllegalStateException("历史成员关系缺少跑团 " + clubId);
+        }
+        ClubDTO dto = new ClubDTO();
+        dto.setId(club.getId());
+        dto.setName(club.getName());
+        return dto;
     }
 
     /**
@@ -269,7 +292,9 @@ public class ClubService {
         if (club == null) {
             return null;
         }
-        return buildClubDTOs(List.of(club)).get(0);
+        ClubDTO result = buildClubDTOs(List.of(club)).get(0);
+        result.setMemberRole(member.getRole());
+        return result;
     }
 
     // ==================== 团长移交（TASK-276 R1） ====================
@@ -301,7 +326,7 @@ public class ClubService {
         if (operatorId == null || clubId == null || targetUserId == null) {
             throw new IllegalArgumentException("operatorId、clubId 与 targetUserId 不能为空");
         }
-        RunningClub club = requireActiveClub(clubId, "跑团不存在或已解散");
+        RunningClub club = requireActiveClubForUpdate(clubId);
         ClubMember operator = findMembershipInClub(clubId, operatorId);
         if (operator == null) {
             throw new BizException(ResultCode.RECORD_NOT_FOUND, "尚未加入该跑团");
@@ -352,6 +377,33 @@ public class ClubService {
         return counts;
     }
 
+    /**
+     * 跑团名称批查（供 internal 端点 {@code GET /internal/clubs/names}，leaderboard-service
+     * 团名缓存 Hash 恢复/改名刷新时的权威源）：一次 {@code selectBatchIds} 回表，返回
+     * clubId→name；已解散跑团行仍保留名称（历史榜展示依据），行被物理删除的不出现在结果中
+     * （消费方按缺失占位）。
+     */
+    public Map<Long, String> listClubNames(List<Long> clubIds) {
+        if (clubIds == null || clubIds.isEmpty()) {
+            return Map.of();
+        }
+        List<Long> distinct = clubIds.stream().filter(Objects::nonNull).distinct().toList();
+        if (distinct.isEmpty()) {
+            return Map.of();
+        }
+        List<RunningClub> clubs = runningClubMapper.selectBatchIds(distinct);
+        if (clubs == null || clubs.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, String> names = new HashMap<>(clubs.size());
+        for (RunningClub club : clubs) {
+            if (club != null && club.getId() != null) {
+                names.put(club.getId(), club.getName());
+            }
+        }
+        return names;
+    }
+
     // ==================== 内部工具 ====================
 
     /** 查询用户当前成员记录（一人一团：全仓至多一行） */
@@ -370,6 +422,14 @@ public class ClubService {
     }
 
     /** 活跃跑团存在性校验：不存在或已解散（status=0）→ 3001（404） */
+    private RunningClub requireActiveClubForUpdate(Long clubId) {
+        RunningClub club = runningClubMapper.selectByIdForUpdate(clubId);
+        if (club == null || !Objects.equals(club.getStatus(), RunningClub.STATUS_ACTIVE)) {
+            throw new BizException(ResultCode.RECORD_NOT_FOUND, "跑团不存在或已解散");
+        }
+        return club;
+    }
+
     private RunningClub requireActiveClub(Long clubId, String message) {
         if (clubId == null) {
             throw new IllegalArgumentException("clubId 不能为空");
@@ -381,7 +441,7 @@ public class ClubService {
         return club;
     }
 
-    /** 批量组装 ClubDTO：一次 selectBatchIds 回表补齐团长昵称（用户缺失时昵称留空） */
+    /** 批量组装 ClubDTO：一次 selectBatchIds 回表补齐创建者昵称（用户缺失时昵称留空） */
     private List<ClubDTO> buildClubDTOs(List<RunningClub> clubs) {
         List<Long> creatorIds = clubs.stream()
                 .map(RunningClub::getCreatorId)

@@ -42,7 +42,9 @@ import static org.mockito.Mockito.when;
 class LeaderboardCacheInvocationTest {
 
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
-            .withUserConfiguration(CachingTestConfiguration.class);
+            .withUserConfiguration(CachingTestConfiguration.class)
+            .withBean(LeaderboardSourceSync.class, () -> mock(LeaderboardSourceSync.class))
+            .withBean(SegmentEffortService.class, () -> mock(SegmentEffortService.class));
 
     @Test
     void controllerOverallQueriesSameSizeOnlyReadZSetOnceThroughSpringProxy() {

@@ -25,7 +25,6 @@ import com.sportverify.api.user.UserApi;
 import com.sportverify.api.user.dto.UserDTO;
 import com.sportverify.api.verify.AppealStatus;
 import com.sportverify.api.verify.VerifyApi;
-import com.sportverify.api.verify.dto.AppealCreateDTO;
 import com.sportverify.api.verify.dto.AppealDTO;
 import com.sportverify.api.verify.dto.VerificationResultDTO;
 import com.sportverify.common.exception.BizException;
@@ -39,7 +38,6 @@ import com.sportverify.record.mapper.RecordLikeMapper;
 import com.sportverify.record.mapper.SportRecordMapper;
 import com.sportverify.record.mapper.TrackPointArchiveMapper;
 import com.sportverify.record.mapper.TrackPointMapper;
-import com.sportverify.record.mq.RecordEventProducer;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -73,8 +71,8 @@ import java.util.Set;
  *
  * <p>职责：</p>
  * <ul>
- *   <li>提交：request_id 唯一键幂等 → 记录直接以 VERIFYING 落单表 + 轨迹按 user_id%16 分片落库
- *       → 提交后发 SUBMITTED 事件（提交事务内不再单独 UPDATE 出不可见的 SUBMITTED 中间态）；</li>
+ *   <li>提交：用户内请求键幂等 → 记录直接以 VERIFYING 落单表 + 轨迹按 user_id%16 分片落库
+ *       → 同事务写入待投递的 SUBMITTED 事件；</li>
  *   <li>状态回调：verify 判定/终判后以乐观锁驱动迁移（冲突 3003）；</li>
  *   <li>轨迹查询：先经 sport_record 解析 user_id，再按 user_id 路由单分片；</li>
  *   <li>申诉：REJECTED→APPEALING（经 verify-api 建申诉单，record_id 唯一）。</li>
@@ -87,9 +85,8 @@ public class SportRecordService {
     private final SportRecordMapper sportRecordMapper;
     private final TrackPointMapper trackPointMapper;
     private final TrackPointArchiveMapper trackPointArchiveMapper;
-    private final RecordEventProducer recordEventProducer;
+    private final RecordOutbox recordOutbox;
     private final VerifyApi verifyApi;
-    private final VerifyDegradeService verifyDegradeService;
     /** user-service Feign（好友域）：FRIENDS 可见记录读取面逐对好友判断（TASK-221）。 */
     private final UserApi userApi;
     /** 点赞 DB 级联清理（TASK-223，经 setter 注入避免构造参数超 8）。 */
@@ -98,23 +95,31 @@ public class SportRecordService {
     private RecordLikeService recordLikeService;
     /** leaderboard-service Feign（TASK-223 D1 删除后回撤榜单里程贡献，经 setter 注入避免构造参数超 8）。 */
     private LeaderboardApi leaderboardApi;
-    /** 跑团里程入账旁路（TASK-276 R2，经 setter 注入避免构造参数超 8）。 */
-    private ClubDistanceSettleService clubDistanceSettleService;
+    private RecordFlowMetrics flowMetrics;
+    private RecordAppealAcceptance recordAppeals;
+
+    @Autowired
+    public void setFlowMetrics(RecordFlowMetrics flowMetrics) {
+        this.flowMetrics = flowMetrics;
+    }
+
+    @Autowired
+    public void setRecordAppeals(RecordAppealAcceptance recordAppeals) {
+        this.recordAppeals = recordAppeals;
+    }
 
     @Autowired
     public SportRecordService(SportRecordMapper sportRecordMapper,
                               TrackPointMapper trackPointMapper,
                               TrackPointArchiveMapper trackPointArchiveMapper,
-                              RecordEventProducer recordEventProducer,
+                              RecordOutbox recordOutbox,
                               VerifyApi verifyApi,
-                              VerifyDegradeService verifyDegradeService,
                               UserApi userApi) {
         this.sportRecordMapper = sportRecordMapper;
         this.trackPointMapper = trackPointMapper;
         this.trackPointArchiveMapper = trackPointArchiveMapper;
-        this.recordEventProducer = recordEventProducer;
+        this.recordOutbox = recordOutbox;
         this.verifyApi = verifyApi;
-        this.verifyDegradeService = verifyDegradeService;
         this.userApi = userApi;
     }
 
@@ -136,18 +141,6 @@ public class SportRecordService {
         this.leaderboardApi = leaderboardApi;
     }
 
-    /**
-     * 注入跑团里程入账旁路（TASK-276 R2 终态迁移成功后入账/回退跑团里程）。
-     *
-     * <p>{@code required=false}：入账是<b>可选旁路</b>，裁剪上下文（如 {@code RecordServiceCircularDependencyTest}
-     * 的按需装配上下文）不注册该 bean 时不应阻断 SportRecordService 装配；缺省未注入时
-     * {@link #statusCallback} 按「无旁路」降级（零操作），生产上下文由组件扫描正常注入。</p>
-     */
-    @Autowired(required = false)
-    public void setClubDistanceSettleService(ClubDistanceSettleService clubDistanceSettleService) {
-        this.clubDistanceSettleService = clubDistanceSettleService;
-    }
-
     /** 提交事务分段计时开关（TASK-139 插桩，默认关闭；true 时日志周期打 SUBMIT_TX_TIMING snapshot） */
     @Value("${record.submit.tx-timing-enabled:false}")
     private boolean txTimingEnabled;
@@ -158,13 +151,10 @@ public class SportRecordService {
     /**
      * 提交运动记录。
      *
-     * <p>幂等：uk_request_id 唯一键，重复提交捕获 DuplicateKeyException 后
-     * 返回原记录（接口层映射为 3004 + 原结果，规范「重复提交幂等」）。</p>
+     * <p>相同用户与请求键对应同一份申报内容。重复插入通过唯一键处理。</p>
      *
-     * <p>本地事务边界（ADR-0009）：{@code @Transactional} 覆盖主记录 + 轨迹点；
-     * 首次提交直接 INSERT VERIFYING / version=0，事务内不再对不可见的 SUBMITTED
-     * 中间态单独 UPDATE（TASK-139 缩短提交 DB 足迹）。MQ/Feign 仅在
-     * {@code afterCommit} 触发，轨迹写入失败不得发出校验事件。</p>
+     * <p>主记录、轨迹点和待发送消息在同一事务中写入。首次提交直接写 VERIFYING，
+     * 事务结束后由中继发送消息。</p>
      */
     @Transactional(rollbackFor = Exception.class)
     public RecordSubmitResultDTO submit(RecordSubmitDTO dto) {
@@ -186,21 +176,19 @@ public class SportRecordService {
             });
         }
 
-        // 1. 幂等前置校验（唯一键冲突的兜底在 insert 捕获）；
-        //    requestId 必填校验由控制器层 @Valid + DTO 注解承担，此处不再重复判空
+        int sportType = resolveSportType(dto.getSportType());
+        int visibility = resolveVisibility(dto.getVisibility());
+        String fingerprint = SubmissionFingerprint.of(dto, sportType, visibility);
+
         long tSelect = System.nanoTime();
-        SportRecord existing = sportRecordMapper.selectByRequestId(dto.getRequestId());
+        SportRecord existing = sportRecordMapper.selectByRequestId(dto.getUserId(), dto.getRequestId(), false);
         txRec.span("select", tSelect);
         if (existing != null) {
-            log.info("重复提交幂等返回：requestId={}, recordId={}", dto.getRequestId(), existing.getId());
-            return RecordSubmitResultDTO.of(existing.getId(), existing.getRequestId(),
-                    existing.getStatus(), true, "重复提交，返回原结果");
+            return replaySubmission(existing, fingerprint);
         }
-
-        // 1.1 运动类型解析：缺省回退 RUNNING（历史默认）；枚举外取值拒绝（规范「未知类型拒绝」）
-        Integer sportType = resolveSportType(dto.getSportType());
-        // 1.2 可见性解析：缺省（null）回退 PUBLIC（历史 & 新记录默认公开）；枚举外取值拒绝（TASK-221）
-        Integer visibility = resolveVisibility(dto.getVisibility());
+        if (flowMetrics != null) {
+            flowMetrics.checkAdmission();
+        }
 
         // 1.3 关键字段物理推导与合理性校验（TASK-234）：
         //     - startTime / endTime / duration / distance 未显式提供且 points 非空时，服务端基于
@@ -238,6 +226,7 @@ public class SportRecordService {
         //    历史行/回调路径的合法状态
         SportRecord record = new SportRecord();
         record.setRequestId(dto.getRequestId());
+        record.setRequestFingerprint(fingerprint);
         record.setUserId(dto.getUserId());
         record.setSportType(sportType);
         record.setStartTime(startTime);
@@ -252,13 +241,11 @@ public class SportRecordService {
         try {
             sportRecordMapper.insert(record);
         } catch (DuplicateKeyException e) {
-            // 并发重复提交：唯一键冲突 → 返回原结果
-            SportRecord origin = sportRecordMapper.selectByRequestId(dto.getRequestId());
+            SportRecord origin = sportRecordMapper.selectByRequestId(dto.getUserId(), dto.getRequestId(), true);
             if (origin == null) {
                 throw new BizException(ResultCode.SYSTEM_ERROR, "幂等冲突但原记录查询失败");
             }
-            return RecordSubmitResultDTO.of(origin.getId(), origin.getRequestId(),
-                    origin.getStatus(), true, "重复提交，返回原结果");
+            return replaySubmission(origin, fingerprint);
         }
         txRec.span("insertMain", tInsert);
 
@@ -282,7 +269,7 @@ public class SportRecordService {
         //    与回调/补偿路径的 SUBMITTED→VERIFYING 迁移保留
 
         // 5.1 分段计时收口（TASK-139 插桩）：commit 段在真正提交前后取点；
-        //     本同步注册在事件发布之前，afterCommit 按注册序先收口再发事件，提交段不被 MQ 发送污染
+        //     消息发送由独立中继负责。落待投递行的耗时属于本地事务。
         if (txTimingEnabled) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 private long commitStart;
@@ -300,32 +287,30 @@ public class SportRecordService {
             });
         }
 
-        // 5. 事务提交后异步发 SUBMITTED 事件进入校验流程（避免事务回滚导致孤儿事件）；
-        //    不在请求线程 syncSend；失败回调里降级 Feign 直调（熔断保护，VerifyApiFallback 抛 4001）；
-        //    直调仍失败 → 熔断降级转人工（MANUAL_REVIEW 终态），提交主链路不挂
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                Long recordId = record.getId();
-                recordEventProducer.publishSubmitted(recordId, record.getUserId(),
-                        () -> fallbackTriggerVerify(recordId));
-            }
-        });
+        recordOutbox.appendSubmission(record.getId(), record.getUserId());
+        if (flowMetrics != null) {
+            measureAfterCommit(flowMetrics::accepted);
+        }
         return RecordSubmitResultDTO.of(record.getId(), record.getRequestId(),
                 record.getStatus(), false, "提交成功，进入校验");
     }
 
-    /**
-     * MQ 异步发送失败后的降级：Feign 直调触发校验；直调仍失败则转人工。
-     * 供 afterCommit 失败回调调用（可能在 RocketMQ 回调线程执行）。
-     */
-    void fallbackTriggerVerify(Long recordId) {
-        log.warn("MQ 发布失败，降级 Feign 直调触发校验：recordId={}", recordId);
-        try {
-            verifyApi.triggerVerify(recordId);
-        } catch (Exception ex) {
-            // verify 不可用（熔断 OPEN/连接拒绝，4001）：转人工，不再无限 VERIFYING
-            verifyDegradeService.degradeToManualReview(recordId, ex);
+    private RecordSubmitResultDTO replaySubmission(SportRecord existing, String fingerprint) {
+        if (existing.getRequestFingerprint() != null && !existing.getRequestFingerprint().equals(fingerprint)) {
+            throw new BizException(ResultCode.SUBMISSION_PAYLOAD_CONFLICT);
+        }
+        return RecordSubmitResultDTO.of(existing.getId(), existing.getRequestId(),
+                existing.getStatus(), true, "重复提交，返回原结果");
+    }
+
+    private void measureAfterCommit(Runnable measurement) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    measurement.run();
+                }
+            });
         }
     }
 
@@ -333,11 +318,9 @@ public class SportRecordService {
      * 状态回调（verify 判定/终判后驱动迁移，规范「校验状态机」）。
      * 乐观锁并发控制：影响 0 行 → 3003；目标状态与当前一致视为幂等成功（重试场景）。
      *
-     * <p>跑团里程入账旁路（TASK-276 R2）：终态迁移<b>成功后</b>调用
-     * {@link ClubDistanceSettleService#settleOnMigration} 按净额增量入账/回退用户所在跑团的里程。
-     * 该调用为 best-effort 旁路——服务自身已吞并全部异常，此处再兜一层保险，
-     * 任何失败只 WARN 留证，<b>绝不阻断</b>状态回调主流程（跨服务最终一致，ADR-0009）。</p>
+     * <p>生效状态的事件与跑团里程任务在本地事务中落库，由中继异步处理。</p>
      */
+    @Transactional(rollbackFor = Exception.class)
     public void statusCallback(StatusCallbackDTO dto) {
         SportRecord record = sportRecordMapper.selectById(dto.getRecordId());
         if (record == null) {
@@ -347,67 +330,45 @@ public class SportRecordService {
             log.info("状态回调幂等跳过：recordId={}, status={}", dto.getRecordId(), dto.getToStatus());
             return;
         }
-        int rows = sportRecordMapper.updateStatus(dto.getRecordId(),
-                dto.getFromStatus(), dto.getToStatus(), dto.getVersion());
+        if (!isVerificationTransition(dto.getFromStatus(), dto.getToStatus())) {
+            throw new BizException(ResultCode.RECORD_STATUS_INVALID, "不支持的判定状态迁移");
+        }
+        int rows;
+        if (dto.getToStatus() == RecordStatus.PASSED.getCode() || dto.getToStatus() == RecordStatus.REJECTED.getCode()) {
+            rows = sportRecordMapper.applyInitialVerdict(dto);
+        } else {
+            rows = sportRecordMapper.updateStatus(dto.getRecordId(), dto.getFromStatus(),
+                    dto.getToStatus(), dto.getVersion());
+        }
         if (rows == 0) {
             // 并发冲突：状态或版本已变更（规范「并发冲突」场景）
             throw new BizException(ResultCode.RECORD_STATUS_INVALID, "并发冲突：记录状态或版本已变更");
         }
-        log.info("状态回调成功：recordId={}, {} → {}", dto.getRecordId(), dto.getFromStatus(), dto.getToStatus());
-        // 终态迁移成功分支：跑团里程入账旁路（best-effort，失败仅日志告警，不抛出阻断主流程）
-        if (clubDistanceSettleService != null) {
-            try {
-                clubDistanceSettleService.settleOnMigration(dto.getRecordId(), dto.getToStatus());
-            } catch (Exception e) {
-                log.warn("跑团里程入账旁路异常（best-effort，不阻断状态回调）：recordId={}",
-                        dto.getRecordId(), e);
-            }
+        if (dto.getToStatus() != RecordStatus.VERIFYING.getCode()) {
+            recordOutbox.appendStatus(dto.getRecordId(), record.getUserId(), dto.getVersion() + 1, dto.getToStatus());
         }
+        if (flowMetrics != null && (dto.getToStatus() == RecordStatus.PASSED.getCode()
+                || dto.getToStatus() == RecordStatus.REJECTED.getCode())) {
+            measureAfterCommit(() -> flowMetrics.decided(dto.getToStatus(), record.getCreatedAt()));
+        }
+        log.info("状态回调成功：recordId={}, {} → {}", dto.getRecordId(), dto.getFromStatus(), dto.getToStatus());
     }
 
-    /**
-     * 提交申诉（规范「申诉提交」场景）。
-     *
-     * <p>顺序：先经 verify-api 建申诉单（verify_db，record_id 唯一、重复幂等），
-     * 再乐观锁迁移 REJECTED→APPEALING；若迁移影响 0 行但记录已 APPEALING，
-     * 视为并发重复申诉（幂等成功）。跨库无强一致（§5.3），由重试收敛。</p>
-     */
+    private static boolean isVerificationTransition(int from, int to) {
+        if (from == RecordStatus.SUBMITTED.getCode()) {
+            return to == RecordStatus.VERIFYING.getCode();
+        }
+        if (from == RecordStatus.APPEALING.getCode()) {
+            return to == RecordStatus.RE_PASSED.getCode() || to == RecordStatus.RE_CONFIRMED.getCode();
+        }
+        return (from == RecordStatus.VERIFYING.getCode() || from == RecordStatus.MANUAL_REVIEW.getCode())
+                && (to == RecordStatus.PASSED.getCode() || to == RecordStatus.REJECTED.getCode());
+    }
+
+    /** 提交申诉。受理与建单任务先提交，审核服务幂等建单。 */
     public AppealDTO appeal(Long recordId, Long caller, String reason) {
-        SportRecord record = sportRecordMapper.selectById(recordId);
-        if (record == null) {
-            throw new BizException(ResultCode.RECORD_NOT_FOUND);
-        }
-        // 归属校验（TASK-204）：caller 非空且不等于记录归属人 → 403 越权。
-        // 仅 app.auth.enabled=true 时 caller 非空；false 时恒 null → 零改动降级旧行为。
-        if (caller != null && !caller.equals(record.getUserId())) {
-            throw new BizException(ResultCode.FORBIDDEN);
-        }
-        if (record.getStatus() == null || record.getStatus() != RecordStatus.REJECTED.getCode()) {
-            throw new BizException(ResultCode.RECORD_STATUS_INVALID, "仅 REJECTED 记录可发起申诉");
-        }
-        // 申诉防线（课题 3）：已归档记录拒绝——复判会拉轨迹点，冷数据已迁走，读空无意义
-        if (Objects.equals(record.getArchived(), 1)) {
-            throw new BizException(ResultCode.RECORD_STATUS_INVALID, "记录已归档，不支持申诉");
-        }
-        // 建申诉单（唯一键冲突由 verify 侧幂等返回既有单）；
-        // userId 以记录归属人为准（服务端权威，不信任调用方入参，且避免入参缺失导致 NOT NULL 落库失败）
-        Result<AppealDTO> appealResp = verifyApi.createAppeal(new AppealCreateDTO(recordId, record.getUserId(), reason));
-        if (appealResp == null || appealResp.getCode() != 0) {
-            throw new BizException(ResultCode.VERIFY_SERVICE_UNAVAILABLE,
-                    "创建申诉单失败：" + (appealResp == null ? "无响应" : appealResp.getMessage()));
-        }
-        AppealDTO appeal = appealResp.getData();
-        // 乐观锁迁移
-        int rows = sportRecordMapper.updateStatus(recordId,
-                RecordStatus.REJECTED.getCode(), RecordStatus.APPEALING.getCode(), record.getVersion());
-        if (rows == 0) {
-            SportRecord cur = sportRecordMapper.selectById(recordId);
-            if (cur == null || cur.getStatus() == null || cur.getStatus() != RecordStatus.APPEALING.getCode()) {
-                throw new BizException(ResultCode.RECORD_STATUS_INVALID, "并发冲突：状态迁移失败");
-            }
-            log.info("申诉已由并发请求完成：recordId={}", recordId);
-        }
-        return appeal;
+        SportRecord accepted = recordAppeals.accept(recordId, caller, reason);
+        return recordAppeals.dispatchNow(accepted);
     }
 
     /**
@@ -427,13 +388,16 @@ public class SportRecordService {
      */
     @Transactional(rollbackFor = Exception.class)
     public void deleteRecord(Long caller, Long recordId) {
-        SportRecord record = recordId == null ? null : sportRecordMapper.selectById(recordId);
+        SportRecord record = recordId == null ? null : sportRecordMapper.selectByIdForUpdate(recordId);
         if (record == null) {
             throw new BizException(ResultCode.RECORD_NOT_FOUND);
         }
         // 归属校验：caller 非空且不等于记录归属人 → 403 越权
         if (caller != null && !caller.equals(record.getUserId())) {
             throw new BizException(ResultCode.FORBIDDEN);
+        }
+        if (Objects.equals(record.getStatus(), RecordStatus.APPEALING.getCode())) {
+            throw new BizException(ResultCode.RECORD_STATUS_INVALID, "申诉处理中，复核完成后可删除");
         }
 
         // 1. 级联删除轨迹点（携带 user_id 分片键路由单分片，避免广播）
@@ -450,9 +414,14 @@ public class SportRecordService {
         }
 
         // 3. 删除主记录（按 id + userId 条件删除）
-        sportRecordMapper.delete(new LambdaQueryWrapper<SportRecord>()
+        int removed = sportRecordMapper.delete(new LambdaQueryWrapper<SportRecord>()
                 .eq(SportRecord::getId, recordId)
-                .eq(SportRecord::getUserId, record.getUserId()));
+                .eq(SportRecord::getUserId, record.getUserId())
+                .eq(SportRecord::getVersion, record.getVersion()));
+        if (removed != 1) {
+            throw new BizException(ResultCode.RECORD_STATUS_INVALID, "删除时记录状态已变更");
+        }
+        recordOutbox.appendStatus(recordId, record.getUserId(), record.getVersion() + 1, null);
 
         // 4. 事务提交后 best-effort 清理 Redis 缓存（异常吞并留证，不阻断主链路）
         if (recordLikeService != null) {
@@ -529,6 +498,7 @@ public class SportRecordService {
      * 先查一次 sport_record 得到元数据与 user_id，若不存在抛 3001；
      * 再按 user_id 路由对应分片查询全部轨迹点（按 seq 升序）。
      */
+    @Transactional(readOnly = true)
     public RecordWithPointsDTO getRecordWithPoints(Long recordId) {
         SportRecord record = sportRecordMapper.selectById(recordId);
         if (record == null) {
@@ -537,6 +507,14 @@ public class SportRecordService {
         SportRecordDTO recordDto = new SportRecordDTO();
         BeanUtils.copyProperties(record, recordDto);
 
+        if (Objects.equals(record.getArchived(), 1)) {
+            List<TrackPointDTO> points = trackPointArchiveMapper.selectList(new LambdaQueryWrapper<TrackPointArchive>()
+                            .eq(TrackPointArchive::getRecordId, recordId)
+                            .eq(TrackPointArchive::getUserId, record.getUserId())
+                            .orderByAsc(TrackPointArchive::getSeq))
+                    .stream().map(this::toHotPoint).map(this::toDto).toList();
+            return new RecordWithPointsDTO(recordDto, points);
+        }
         List<TrackPointDTO> points = trackPointMapper.selectList(new LambdaQueryWrapper<TrackPoint>()
                         .eq(TrackPoint::getRecordId, recordId)
                         .eq(TrackPoint::getUserId, record.getUserId())
@@ -552,6 +530,7 @@ public class SportRecordService {
      * 代理对 COUNT/LIMIT 分片重写并在内存合并——分页插件绑定代理数据源后跨分片结果完整。
      * 按 archived 标志冷热路由（课题 3）：归档分支同口径查 track_point_archive。
      */
+    @Transactional(readOnly = true)
     public Page<TrackPointDTO> pagePoints(Long recordId, Long caller, long page, long size) {
         SportRecord record = sportRecordMapper.selectById(recordId);
         if (record == null) {
@@ -635,27 +614,29 @@ public class SportRecordService {
      * @param visibility 目标可见性（0/1/2）
      * @return 修改后的记录详情
      */
+    @Transactional
     public SportRecordDTO updateVisibility(Long caller, Long recordId, Integer visibility) {
         if (visibility == null || RecordVisibility.fromCode(visibility) == null) {
             throw new IllegalArgumentException("非法可见性：" + visibility);
         }
-        SportRecord record = sportRecordMapper.selectById(recordId);
+        SportRecord record = sportRecordMapper.selectByIdForUpdate(recordId);
         if (record == null) {
             throw new BizException(ResultCode.RECORD_NOT_FOUND);
         }
         if (caller != null && !caller.equals(record.getUserId())) {
             throw new BizException(ResultCode.FORBIDDEN);
         }
-        // G2（TASK-260 R1，照 E30/TASK-256 修法）：可见性单列 UPDATE，不整行回写——
-        // 旧实现 selectById 快照整行 updateById，与 verify statusCallback 乐观锁迁移并发时，
-        // 毫秒级窗口内可用 VERIFYING/v0 旧快照覆盖已迁移的 PASSED/v1（status/version 一并回退）；
-        // 单列 UPDATE 天然原子，SET 列不含 status/version，旧快照无从覆盖状态机字段
-        sportRecordMapper.update(null, new LambdaUpdateWrapper<SportRecord>()
-                .eq(SportRecord::getId, recordId)
-                .set(SportRecord::getVisibility, visibility));
+        if (!visibility.equals(record.getVisibility())) {
+            sportRecordMapper.update(null, new LambdaUpdateWrapper<SportRecord>()
+                    .eq(SportRecord::getId, recordId)
+                    .set(SportRecord::getVisibility, visibility)
+                    .setSql("version = version + 1"));
+            record.setVersion(record.getVersion() + 1);
+            record.setVisibility(visibility);
+            recordOutbox.appendVisibility(recordId, record.getUserId(), record.getVersion(), record.getStatus());
+        }
         SportRecordDTO dto = new SportRecordDTO();
         BeanUtils.copyProperties(record, dto);
-        dto.setVisibility(visibility); // 局部变量携带新值（不整行回写，E30 同款）
         return dto;
     }
 
@@ -901,9 +882,10 @@ public class SportRecordService {
         Set<LocalDate> activeDates = new HashSet<>();
         Map<Integer, Integer> typeCounts = new LinkedHashMap<>();
         for (SportRecord row : weekRows) {
-            double km = row.getDistance() == null
-                    ? 0.0 : row.getDistance().doubleValue();
-            Integer duration = row.getDuration();
+            BigDecimal distance = row.verifiedOrSubmittedDistanceKm();
+            double km = distance == null ? 0.0 : distance.doubleValue();
+            Integer verifiedDuration = row.getVerifiedDurationSeconds();
+            Integer duration = verifiedDuration == null ? row.getDuration() : verifiedDuration;
             totalMeters += km * 1000.0;
             totalSeconds += duration == null ? 0 : duration;
             totalCalories += km * caloriesPerKm(row.getSportType());
@@ -922,8 +904,8 @@ public class SportRecordService {
 
         double prevMeters = 0;
         for (SportRecord row : prevRows) {
-            prevMeters += row.getDistance() == null
-                    ? 0.0 : row.getDistance().doubleValue() * 1000.0;
+            BigDecimal distance = row.verifiedOrSubmittedDistanceKm();
+            prevMeters += distance == null ? 0.0 : distance.doubleValue() * 1000.0;
         }
 
         dto.setTotalDistanceMeters(round2(totalMeters));
@@ -943,14 +925,14 @@ public class SportRecordService {
 
     /**
      * 周报窗口查询：归属人 + 通过终态 + 活动时间口径 COALESCE(start_time, created_at)
-     * 归窗（G11/TASK-260 R4 与 myStats/pageMyRecords 统一）；单列投影个人量级无分页。
+     * 归窗（G11/TASK-260 R4 与 myStats/pageMyRecords 统一），仅读取周报所需列。
      */
     private List<SportRecord> selectPassedRecordsInWeek(Long userId, LocalDate start,
                                                         LocalDate end) {
         return sportRecordMapper.selectList(new LambdaQueryWrapper<SportRecord>()
                 .select(SportRecord::getStartTime, SportRecord::getCreatedAt,
-                        SportRecord::getDistance, SportRecord::getDuration,
-                        SportRecord::getSportType)
+                        SportRecord::getDistance, SportRecord::getVerifiedDistanceKm,
+                        SportRecord::getDuration, SportRecord::getVerifiedDurationSeconds, SportRecord::getSportType)
                 .eq(SportRecord::getUserId, userId)
                 .in(SportRecord::getStatus, PASS_STATUS_CODES)
                 .apply("COALESCE(start_time, created_at) >= {0}", start.atStartOfDay())
@@ -1051,7 +1033,7 @@ public class SportRecordService {
      * <p>申诉单数据本体在 verify_db（verify-service 侧），本服务仅在申诉提交路径把 {@code REJECTED→APPEALING}
      * 迁移持久化于 {@code sport_record.status}。故申诉「存在性 + 进度」由记录状态权威推导：</p>
      * <ul>
-     *   <li>{@code status=APPEALING(4)} → 申诉已提交、待人工复核（对应 AppealStatus.PENDING）；</li>
+     *   <li>{@code status=APPEALING(4)} → 申诉已受理、等待建单或复核（对应 AppealStatus.PENDING）；</li>
      *   <li>{@code status=RE_PASSED(5)} → 终判改判通过（AppealStatus.RE_PASSED）；</li>
      *   <li>{@code status=RE_CONFIRMED(6)} → 终判维持拒绝（AppealStatus.RE_CONFIRMED）；</li>
      *   <li>其余状态 → 无申诉单，返回的 {@link AppealDTO#getStatus()} 为 null 作为「无申诉」信号。
@@ -1321,26 +1303,13 @@ public class SportRecordService {
     }
 
     /**
-     * 个人核心统计（TASK-231 服务端聚合端点 + TASK-232 SQL 聚合下推，归属即身份）。
+     * 个人核心统计。总数涵盖该用户全部记录，通过数和里程只计 PASSED、RE_PASSED。
+     * 里程优先取核定值，核定值为 NULL 时取申报值。通过率以全部记录为分母，
+     * 无记录时为 {@code 0%}。
      *
-     * <p>与列表彻底解耦：查询条件仅为归属人（{@code WHERE user_id=?}，构造上天然无越权），
-     * <b>不过滤状态、不分页</b>——totalCount / totalDistance / passCount 覆盖该用户全部记录，
-     * 修掉了此前前端「size=500 单次拉取 + 浏览器内存聚合」的截断与翻页耦合两处技术债。</p>
-     *
-     * <p>查询形态（TASK-232 SQL 聚合下推 + TASK-235 时间口径对齐）：全量指标由
-     * {@code selectAggByUserId} 单行聚合（{@code COUNT(*)} / {@code COALESCE(SUM(distance),0)} /
-     * {@code COUNT(CASE WHEN status IN (PASSED,RE_PASSED) THEN 1 END)}）在数据库端算出，
-     * 不再把该用户全部记录投影到 JVM 内存汇总；近 30 天日粒度只查
-     * {@code user_id=? AND COALESCE(start_time, created_at) >= windowStart}（时间窗收窄，
-     * 仅窗口内行做内存按日累加——窗口口径由 created_at 改为活动时间，与 TASK-234
-     * 目标服务统一，离线补传/跨零点上传记录按运动时间归日、不再误判断签）。</p>
-     *
-     * <p>口径：totalDistance 与 dailyDistances 各值保留两位小数（HALF_UP，null 距离按 0 计）；
-     * passCount 仅计通过终态 PASSED(2) / RE_PASSED(5)（与 {@link #myStreak} 同款入账口径）；
-     * passRate 为 {@code "%.1f%%"} 格式化串，无记录时为 {@code 0%}；dailyDistances 以服务器时钟
-     * {@code LocalDate.now()} 为窗口右端，恒返回 {@link #STATS_DAILY_WINDOW_DAYS} 个自然日
-     * （升序、无记录日补 0），按 COALESCE(start_time, created_at) 落入自然日汇总，
-     * 窗口外的记录只计入总量。</p>
+     * <p>全量指标由数据库单行聚合。每日里程按 {@code COALESCE(start_time, created_at)}
+     * 归日，以服务器当日为右端，按日期升序返回最近 {@link #STATS_DAILY_WINDOW_DAYS} 天，
+     * 无记录日补 0。总里程和每日里程均保留两位小数（HALF_UP）。</p>
      *
      * @param userId 归属用户（控制器按身份语义解析，非空）
      * @return 个人核心统计（全量口径）
@@ -1359,15 +1328,12 @@ public class SportRecordService {
             daily.put(windowStart.plusDays(i).toString(), BigDecimal.ZERO);
         }
 
-        // 3. 日粒度：窗口内 (start_time, created_at, distance) 投影，窗口下界按活动时间口径
-        //    COALESCE(start_time, created_at) >= windowStart（TASK-235 与 myStreak/目标服务统一）——
-        //    离线补传/跨零点上传记录按运动开始时间归属自然日，不再按上传时间误判断签；
-        //    窗口行仍受时间窗收窄（非全量拉取），窗口外记录仅计入第 1 步总量
         List<SportRecord> windowRows = sportRecordMapper.selectList(
                 new LambdaQueryWrapper<SportRecord>()
                         .select(SportRecord::getStartTime, SportRecord::getCreatedAt,
-                                SportRecord::getDistance)
+                                SportRecord::getDistance, SportRecord::getVerifiedDistanceKm)
                         .eq(SportRecord::getUserId, userId)
+                        .in(SportRecord::getStatus, PASS_STATUS_CODES)
                         .apply("COALESCE(start_time, created_at) >= {0}",
                                 windowStart.atStartOfDay()));
         for (SportRecord row : windowRows) {
@@ -1378,8 +1344,10 @@ public class SportRecordService {
             }
             String dayKey = anchor.toLocalDate().toString();
             if (daily.containsKey(dayKey)) {
-                BigDecimal distance = row.getDistance() == null ? BigDecimal.ZERO : row.getDistance();
-                daily.put(dayKey, daily.get(dayKey).add(distance));
+                BigDecimal distance = row.verifiedOrSubmittedDistanceKm();
+                if (distance != null) {
+                    daily.put(dayKey, daily.get(dayKey).add(distance));
+                }
             }
         }
 

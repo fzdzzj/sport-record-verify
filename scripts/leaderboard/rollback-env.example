@@ -1,0 +1,49 @@
+# leaderboard-service 正式回退路径：两个实例共同使用的启动参数（示例值必须替换）
+# 当前版 leaderboard-current 与回退版 leaderboard-rollback 都使用这一组参数；
+# 只有镜像（版本）不同，或者只切换 Nacos 的 leaderboard-service 指针。
+# 两个实例必须共享同一个 leaderboard_db、同一个 Redis、同一个 RocketMQ consumer group。
+
+# ---- 数据面：独立库投影模式（不要退回 record_db / legacy VERIFIED|REJECTED）----
+LEADERBOARD_PROJECTION_ENABLED=true
+LEADERBOARD_MYSQL_SCHEMA=leaderboard_db
+SPRING_DATASOURCE_URL=jdbc:mysql://mysql:3306/leaderboard_db?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+SPRING_DATASOURCE_USERNAME=lb_roll_user
+SPRING_DATASOURCE_PASSWORD=<secret>
+ROCKETMQ_RECORD_STATUS_LEGACY_RESULTS=false
+ROCKETMQ_LEADERBOARD_CONSUMER_GROUP=leaderboard-record-status-group
+SPRING_DATA_REDIS_HOST=redis
+# 共享 Redis 时关闭进程内 L1；否则一个实例写入后另一个实例最长 5 分钟仍返回旧榜
+LEADERBOARD_CACHE_L1_ENABLED=false
+
+# ---- 写者能力：可独立开关，用于“先 MQ、后定时任务”的接管顺序 ----
+LEADERBOARD_MQ_CONSUMER_ENABLED=true
+LEADERBOARD_SCHEDULER_ENABLED=true
+# 只读预热副本（接管前）可设：
+#   LEADERBOARD_MQ_CONSUMER_ENABLED=false
+#   LEADERBOARD_SCHEDULER_ENABLED=false
+
+# ---- 服务发现：真实实例只注册自己的名字，网关只看持久化指针 ----
+# current:  leaderboard-current
+# rollback: leaderboard-rollback
+SPRING_CLOUD_NACOS_DISCOVERY_SERVICE=leaderboard-current
+# 初始 current 必填；回退版启动时改为 leaderboard-rollback
+# SPRING_CLOUD_NACOS_DISCOVERY_SERVICE=leaderboard-rollback
+SPRING_CLOUD_NACOS_DISCOVERY_SERVER_ADDR=nacos:8848
+SPRING_CLOUD_NACOS_CONFIG_SERVER_ADDR=nacos:8848
+
+# ---- 运行节拍（示例为隔离栈加快验证；生产使用代码默认值即可）----
+# LEADERBOARD_SETTLE_INITIAL_DELAY_MS=60000
+# LEADERBOARD_SETTLE_INTERVAL_MS=600000
+# LEADERBOARD_PROJECTION_SCAN_INTERVAL_MS=30000
+# LEADERBOARD_MISSING_CONTRIBUTION_INTERVAL_MS=60000
+# LEADERBOARD_SEGMENT_INTERVAL_MS=3000
+
+# ---- 网关指针（不是实例变量）----
+# 网关 lb://leaderboard-service 只应命中名为 leaderboard-service 的持久化 pointer。
+# 用下面的命令注册新 pointer 后才删除旧 pointer；不要重启网关/其他服务：
+#   node scripts/leaderboard/nacos-pointer.mjs set --nacos http://nacos:8848 \
+#     --service leaderboard-service --target <rollback-container-ip>:8084
+#   node scripts/leaderboard/nacos-pointer.mjs list --nacos http://nacos:8848
+# 回退命令（只改流量目标）：
+#   node scripts/leaderboard/nacos-pointer.mjs set --nacos http://nacos:8848 \
+#     --service leaderboard-service --target <rollback-container-ip>:8084

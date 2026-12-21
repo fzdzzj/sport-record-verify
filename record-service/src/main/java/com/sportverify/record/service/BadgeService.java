@@ -5,7 +5,6 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.sportverify.api.record.RecordStatus;
 import com.sportverify.api.record.SportType;
 import com.sportverify.api.record.dto.MyStreakDTO;
-import com.sportverify.api.record.dto.MyStatsDTO;
 import com.sportverify.record.dto.BadgeDTO;
 import com.sportverify.record.entity.SportRecord;
 import com.sportverify.record.entity.UserBadge;
@@ -31,10 +30,9 @@ import java.util.stream.Collectors;
  * 运动徽章与成就服务（TASK-269，读时结算 + 增量幂等持久化）。
  *
  * <p>解锁模式为 pull-on-read auto-unlock：{@link #listMyBadges} 每次读取时对未解锁勋章
- * 基于已通过记录（PASSED / RE_PASSED，即「有效运动」口径）快速比对——单次维度取
- * {@link SportRecordMapper} 投影，连续打卡维度取 {@link SportRecordService#myStreak}
- * （历史最长连续天数，成就语义下追溯点亮），累计维度取 {@link SportRecordService#myStats}
- * （passCount / totalDistance 全量聚合）——满足即补插 {@code user_badge} 并捕获
+ * 基于已通过记录（PASSED / RE_PASSED，即「有效运动」口径）比对。单次和累计维度共用
+ * {@link SportRecordMapper} 的已通过记录投影，连续打卡维度取 {@link SportRecordService#myStreak}
+ * 的历史最长连续天数。满足目标即补插 {@code user_badge} 并捕获
  * {@link DuplicateKeyException} 幂等兜底。该模式对历史记录零丢失自动追溯，同时对
  * {@code submitRecord} 高并发写主干 0 侵入、0 性能损耗。</p>
  *
@@ -51,7 +49,7 @@ public class BadgeService {
     private final SportRecordMapper sportRecordMapper;
     private final SportRecordService sportRecordService;
 
-    /** 通过终态码集（PASSED(2) / RE_PASSED(5)）：与 myStats 聚合入参、myStreak 入账口径同源 */
+    /** 与 myStreak 同用 PASSED / RE_PASSED 作为有效运动记录。 */
     private static final List<Integer> PASS_STATUS_CODES =
             List.of(RecordStatus.PASSED.getCode(), RecordStatus.RE_PASSED.getCode());
 
@@ -195,17 +193,19 @@ public class BadgeService {
     private BadgeProgress measureProgress(Long userId) {
         List<SportRecord> passedRecords = sportRecordMapper.selectList(
                 new LambdaQueryWrapper<SportRecord>()
-                        .select(SportRecord::getSportType, SportRecord::getDistance,
+                        .select(SportRecord::getSportType, SportRecord::getDistance, SportRecord::getVerifiedDistanceKm,
                                 SportRecord::getStartTime, SportRecord::getCreatedAt)
                         .eq(SportRecord::getUserId, userId)
                         .in(SportRecord::getStatus, PASS_STATUS_CODES));
 
         BadgeProgress progress = new BadgeProgress();
+        progress.passCount = passedRecords.size();
         for (SportRecord record : passedRecords) {
-            BigDecimal distance = record.getDistance();
+            BigDecimal distance = record.verifiedOrSubmittedDistanceKm();
             if (distance == null) {
                 continue;
             }
+            progress.totalDistance = progress.totalDistance.add(distance);
             Integer sportType = record.getSportType();
             if (sportType != null && SportType.RUNNING.getCode() == sportType) {
                 progress.maxRunDistance = progress.maxRunDistance.max(distance);
@@ -221,10 +221,6 @@ public class BadgeService {
 
         MyStreakDTO streak = sportRecordService.myStreak(userId);
         progress.longestStreakDays = streak == null || streak.getLongest() == null ? 0 : streak.getLongest();
-        MyStatsDTO stats = sportRecordService.myStats(userId);
-        progress.passCount = stats == null || stats.getPassCount() == null ? 0L : stats.getPassCount();
-        progress.totalDistance = stats == null || stats.getTotalDistance() == null
-                ? BigDecimal.ZERO : stats.getTotalDistance();
         return progress;
     }
 
@@ -302,7 +298,7 @@ public class BadgeService {
         /** 已通过记录条数（首次有效运动判定） */
         private long passCount;
 
-        /** 历史累计运动总里程 */
+        /** 已通过记录的累计有效里程 */
         private BigDecimal totalDistance = BigDecimal.ZERO;
     }
 }

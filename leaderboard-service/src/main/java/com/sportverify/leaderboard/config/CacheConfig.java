@@ -10,6 +10,7 @@ import org.springframework.cache.CacheManager;
 import org.springframework.cache.annotation.EnableCaching;
 import org.springframework.cache.caffeine.CaffeineCacheManager;
 import org.springframework.cache.support.SimpleValueWrapper;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
@@ -50,6 +51,10 @@ import java.util.concurrent.ThreadLocalRandom;
 @Configuration
 @EnableCaching
 public class CacheConfig {
+
+    /** 多实例共享 Redis 时关闭本机 Caffeine L1，避免切换流量后读到进程内旧榜。 */
+    @Value("${leaderboard.cache.l1-enabled:true}")
+    private boolean l1Enabled = true;
 
     /** 与 {@code LeaderboardService#top} 的 overall {@code @Cacheable} value 一致 */
     private static final String OVERALL_CACHE = "leaderboard:overall";
@@ -100,7 +105,7 @@ public class CacheConfig {
     @Bean
     @Primary
     public CacheManager hierarchicalCacheManager(RedisConnectionFactory connectionFactory) {
-        return new HierarchicalCacheManager(newCaffeineCacheManager(), newRedisCacheManager(connectionFactory));
+        return new HierarchicalCacheManager(newCaffeineCacheManager(), newRedisCacheManager(connectionFactory), l1Enabled);
     }
 
     /**
@@ -150,16 +155,23 @@ public class CacheConfig {
 
         private final CacheManager l1Manager;
         private final CacheManager l2Manager;
+        private final boolean l1Enabled;
         private final Map<String, Cache> caches = new ConcurrentHashMap<>();
 
         HierarchicalCacheManager(CacheManager l1Manager, CacheManager l2Manager) {
+            this(l1Manager, l2Manager, true);
+        }
+
+        HierarchicalCacheManager(CacheManager l1Manager, CacheManager l2Manager, boolean l1Enabled) {
             this.l1Manager = l1Manager;
             this.l2Manager = l2Manager;
+            this.l1Enabled = l1Enabled;
         }
 
         @Override
         public Cache getCache(String name) {
-            return caches.computeIfAbsent(name, n -> new HierarchicalCache(l1Manager.getCache(n), l2Manager.getCache(n)));
+            return caches.computeIfAbsent(name, n ->
+                    new HierarchicalCache(l1Manager.getCache(n), l2Manager.getCache(n), l1Enabled));
         }
 
         @Override
@@ -175,10 +187,16 @@ public class CacheConfig {
 
         private final Cache l1;
         private final Cache l2;
+        private final boolean l1Enabled;
 
         HierarchicalCache(Cache l1, Cache l2) {
+            this(l1, l2, true);
+        }
+
+        HierarchicalCache(Cache l1, Cache l2, boolean l1Enabled) {
             this.l1 = l1;
             this.l2 = l2;
+            this.l1Enabled = l1Enabled;
         }
 
         @Override
@@ -193,12 +211,14 @@ public class CacheConfig {
 
         @Override
         public ValueWrapper get(Object key) {
-            ValueWrapper hit = l1.get(key);
-            if (hit != null) {
-                return hit;
+            if (l1Enabled) {
+                ValueWrapper hit = l1.get(key);
+                if (hit != null) {
+                    return hit;
+                }
             }
             ValueWrapper fromL2 = l2.get(key);
-            if (fromL2 != null) {
+            if (fromL2 != null && l1Enabled) {
                 l1.put(key, fromL2.get());
             }
             return fromL2;
@@ -206,12 +226,14 @@ public class CacheConfig {
 
         @Override
         public <T> T get(Object key, Class<T> type) {
-            T hit = l1.get(key, type);
-            if (hit != null) {
-                return hit;
+            if (l1Enabled) {
+                T hit = l1.get(key, type);
+                if (hit != null) {
+                    return hit;
+                }
             }
             T fromL2 = l2.get(key, type);
-            if (fromL2 != null) {
+            if (fromL2 != null && l1Enabled) {
                 l1.put(key, fromL2);
             }
             return fromL2;
@@ -242,7 +264,9 @@ public class CacheConfig {
          */
         @Override
         public void put(Object key, Object value) {
-            l1.put(key, value);
+            if (l1Enabled) {
+                l1.put(key, value);
+            }
             l2.put(key, value);
         }
 
@@ -258,13 +282,17 @@ public class CacheConfig {
 
         @Override
         public void evict(Object key) {
-            l1.evict(key);
+            if (l1Enabled) {
+                l1.evict(key);
+            }
             l2.evict(key);
         }
 
         @Override
         public void clear() {
-            l1.clear();
+            if (l1Enabled) {
+                l1.clear();
+            }
             l2.clear();
         }
     }

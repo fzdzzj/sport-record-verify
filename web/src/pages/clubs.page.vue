@@ -128,7 +128,6 @@ import {
   getClubMembers,
   getClubs,
   getMyClub,
-  getUserProfile,
   joinClub,
   leaveClub,
   transferClubCaptain,
@@ -196,20 +195,15 @@ function onSearch() {
 
 // ===== 我的跑团状态（一人一团） =====
 const myClub = ref<ClubDTO | null>(null)
-const myRoleLabel = ref('')
+const myRoleLabel = computed(() => {
+  const role = myClub.value?.memberRole
+  return role === 'CAPTAIN' ? '团长' : role === 'MEMBER' ? '团员' : ''
+})
 
 async function loadMyClub() {
   try {
     const res = await getMyClub()
     myClub.value = res.data || null
-    myRoleLabel.value = ''
-    if (myClub.value) {
-      // 团内角色：我的跑团 DTO 不携带本人角色，经个人资料 id 与 creatorId 判定
-      const profile = await getUserProfile()
-      if (profile.data && myClub.value) {
-        myRoleLabel.value = profile.data.id === myClub.value.creatorId ? '团长' : '团员'
-      }
-    }
   } catch {
     myClub.value = null
   }
@@ -224,7 +218,7 @@ const members = ref<ClubMemberDTO[]>([])
 const contributions = ref<Record<number, ClubMemberContributionDTO>>({})
 
 /** 本人是否为团长（成员抽屉内的「移交团长」仅团长可见） */
-const isCaptain = computed(() => myRoleLabel.value === '团长')
+const isCaptain = computed(() => myClub.value?.memberRole === 'CAPTAIN')
 
 /** 成员贡献标签：贡献榜命中才展示（米 → 公里 2 位小数 + 名次） */
 function contributionOf(userId: number): string {
@@ -265,7 +259,7 @@ async function handleTransferCaptain(m: ClubMemberDTO) {
   try {
     await transferClubCaptain(club.id, m.userId)
     message.success(`已将团长移交给「${m.nickname || `用户${m.userId}`}」`)
-    myRoleLabel.value = '团员'
+    myClub.value = { ...club, memberRole: 'MEMBER' }
     await Promise.all([loadMyClub(), loadClubs(), openMembers(club.id, memberClubName.value)])
   } catch (e: any) {
     message.error(e.code ? `[${e.code}] ${e.message}` : (e.message || '移交失败'))
@@ -289,7 +283,6 @@ async function handleLeave() {
     await leaveClub(myClub.value.id)
     message.success('已退出跑团')
     myClub.value = null
-    myRoleLabel.value = ''
     await loadClubs()
   } catch (e: any) {
     message.error(e.code ? `[${e.code}] ${e.message}` : (e.message || '退出失败'))

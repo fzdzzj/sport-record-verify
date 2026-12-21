@@ -5,7 +5,7 @@ import lombok.Data;
 import java.math.BigDecimal;
 
 /**
- * 运动记录只读快照（record_db.sport_record 的榜单视角投影，仅 4 字段）。
+ * 运动记录只读快照（record_db.sport_record 的榜单视角投影）。
  *
  * <p>服务拆分后的数据边界：记录实体的完整字段与写路径（提交/状态机/乐观锁）
  * 仍归 record-service；榜单侧对 {@code sport_record} <b>零写入</b>，
@@ -28,4 +28,6 @@ public class SportRecordSnapshot {
 
     /** 审核状态（RecordStatus.code） */
     private Integer status;
+
+    private int version;
 }

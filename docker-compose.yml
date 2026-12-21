@@ -98,14 +98,25 @@ services:
   rocketmq-broker:
     image: apache/rocketmq:5.2.0
     container_name: sport-verify-rocketmq-broker
-    # -c 必须显式指向挂载的 broker.conf：否则 brokerIP1=127.0.0.1 不生效，
-    # broker 以容器内网 IP 注册路由 → 宿主机服务发送超时（sendDefaultImpl call timeout）
-    command: sh mqbroker -c /home/rocketmq/conf/broker.conf -n rocketmq-namesrv:9876
+    # 新数据卷由 Docker 以 root 创建，赋权后以镜像原有的 rocketmq 用户启动 Broker。
+    user: "0:0"
+    # 客户端从 NameServer 获取 Broker 地址，基础编排供宿主机上的应用直连。
+    command:
+      - sh
+      - -ec
+      - |
+        chown rocketmq:rocketmq /home/rocketmq/store
+        cat /home/rocketmq/conf/broker.conf > /tmp/sport-verify-broker.conf
+        printf '\nbrokerIP1 = %s\n' "$$ROCKETMQ_BROKER_HOST" >> /tmp/sport-verify-broker.conf
+        export HOME=/home/rocketmq
+        exec setpriv --reuid="$$(id -u rocketmq)" --regid="$$(id -g rocketmq)" --clear-groups \
+          sh mqbroker -c /tmp/sport-verify-broker.conf -n "$$NAMESRV_ADDR"
     depends_on:
       rocketmq-namesrv:
         condition: service_healthy
     environment:
       NAMESRV_ADDR: rocketmq-namesrv:9876
+      ROCKETMQ_BROKER_HOST: 127.0.0.1
       # Docker Desktop（WSL2 cgroup v2）下 JDK 已知 NPE：StoreUtil.<clinit> 经
       # CgroupV2Subsystem 读物理内存失败 → long-poll 拉取全部报 CODE:11，消息无法消费；
       # 关闭 JVM 容器感知绕开该路径（读 /proc/meminfo 兜底），见压测变更交付说明
@@ -114,8 +125,8 @@ services:
       - "127.0.0.1:10911:10911"  # Broker 主端口
       - "127.0.0.1:10909:10909"  # 快速重连端口（vIP 通道）
     volumes:
-      # brokerIP1 指向宿主机回环地址：本机 Java 服务（宿主进程）直连 127.0.0.1 可通
       - ./rocketmq/broker.conf:/home/rocketmq/conf/broker.conf:ro
+      - rocketmq-store:/home/rocketmq/store
     healthcheck:
       # 镜像内无 ss/nc（iproute2 未装，会永远 unhealthy），用 bash /dev/tcp 探测端口
       test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/10911"]
@@ -195,6 +206,7 @@ services:
 
 volumes:
   mysql-data:
+  rocketmq-store:
   # PostGIS 路网数据持久化：down 不掉路网，重跑导入脚本按覆盖刷新（幂等）
   postgis-data:
   # Prometheus TSDB 持久化：down 不掉监控历史，up 期间实例下线告警才有历史可比

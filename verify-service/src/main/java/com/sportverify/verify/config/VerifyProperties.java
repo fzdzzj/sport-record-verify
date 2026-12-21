@@ -28,6 +28,8 @@ public class VerifyProperties {
 
     @Data
     public static class Rules {
+        /** Gap beyond which distance and duration cannot be attributed to sampled movement. */
+        private int maxSampleGapSeconds = 30;
         /** 漂移速度阈值 m/s（GPS 跳变特征，各类型共用） */
         private double vDrift = 20.0;
         /**

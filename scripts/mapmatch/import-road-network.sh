@@ -71,7 +71,10 @@ psql -c "TRUNCATE $STAGING_TABLE RESTART IDENTITY;" > /dev/null
 # 单事务原子切换：RENAME 持字典锁毫秒级，替代原 TRUNCATE+重灌的 ACCESS EXCLUSIVE 分钟级窗口，
 # 读侧对该表零阻塞感知。serial 序列随 RENAME 归属迁移（owned sequence 自动改名并更新默认值引用），
 # 自验段查切换后新表 road_edge 语义不变即为归属正确运行时实证。
-psql -c "BEGIN; ALTER TABLE road_edge RENAME TO road_edge_old; ALTER TABLE $STAGING_TABLE RENAME TO road_edge; ALTER TABLE road_edge_old RENAME TO $STAGING_TABLE; COMMIT;" > /dev/null
+DATASET_HASH="$(sha256sum < "$OSM_FILE")"
+DATASET_HASH="${DATASET_HASH%% *}"
+[[ "$DATASET_HASH" =~ ^[a-f0-9]{64}$ ]]
+psql -c "BEGIN; ALTER TABLE road_edge RENAME TO road_edge_old; ALTER TABLE $STAGING_TABLE RENAME TO road_edge; ALTER TABLE road_edge_old RENAME TO $STAGING_TABLE; COMMENT ON TABLE road_edge IS 'sports-dataset:sha256:$DATASET_HASH'; COMMIT;" > /dev/null
 
 echo "[4/4] 导入自验：路网表总量 + 按类型抽样（查切换后的 road_edge 新表）..."
 psql -c "SELECT count(*) AS edges, count(DISTINCT osm_way_id) AS ways, round(sum(ST_Length(geom::geography))) AS total_m FROM road_edge;"

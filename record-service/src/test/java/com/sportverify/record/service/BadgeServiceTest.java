@@ -1,10 +1,11 @@
 package com.sportverify.record.service;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.sportverify.api.record.RecordStatus;
 import com.sportverify.api.record.SportType;
-import com.sportverify.api.record.dto.MyStatsDTO;
 import com.sportverify.api.record.dto.MyStreakDTO;
 import com.sportverify.record.dto.BadgeDTO;
 import com.sportverify.record.entity.SportRecord;
@@ -17,6 +18,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.Captor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -24,7 +26,9 @@ import org.springframework.dao.DuplicateKeyException;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -60,20 +64,25 @@ class BadgeServiceTest {
     @Mock
     private SportRecordService sportRecordService;
 
+    @Captor
+    private ArgumentCaptor<LambdaQueryWrapper<SportRecord>> sportRecordQuery;
+
     @InjectMocks
     private BadgeService badgeService;
 
     @BeforeEach
     void setUp() {
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), UserBadge.class);
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), SportRecord.class);
     }
 
     // ==================== 读时结算：9 大徽章判定 ====================
 
-    /** FIRST_STEP：stats.passCount>=1 即解锁（首次有效运动记录） */
+    /** FIRST_STEP：首次有效运动记录即解锁。 */
     @Test
     void listMyBadges_firstPassedRecord_unlocksFirstStep() {
-        when(sportRecordService.myStats(USER_ID)).thenReturn(stats(1L, "3.20"));
+        when(sportRecordMapper.selectList(any())).thenReturn(
+                List.of(record(SportType.RUNNING, "3.20", LocalDateTime.of(2026, 10, 18, 10, 0))));
 
         List<BadgeDTO> wall = badgeService.listMyBadges(USER_ID);
 
@@ -99,7 +108,7 @@ class BadgeServiceTest {
         List<BadgeDTO> wall = badgeService.listMyBadges(USER_ID);
 
         ArgumentCaptor<UserBadge> captor = ArgumentCaptor.forClass(UserBadge.class);
-        verify(userBadgeMapper, times(2)).insert(captor.capture());
+        verify(userBadgeMapper, times(3)).insert(captor.capture());
         assertTrue(captor.getAllValues().stream().map(UserBadge::getBadgeCode)
                 .anyMatch("TEN_KM_RUN"::equals));
         assertTrue(captor.getAllValues().stream().map(UserBadge::getBadgeCode)
@@ -122,7 +131,7 @@ class BadgeServiceTest {
         badgeService.listMyBadges(USER_ID);
 
         ArgumentCaptor<UserBadge> captor = ArgumentCaptor.forClass(UserBadge.class);
-        verify(userBadgeMapper, times(3)).insert(captor.capture());
+        verify(userBadgeMapper, times(4)).insert(captor.capture());
         assertTrue(captor.getAllValues().stream().map(UserBadge::getBadgeCode)
                 .anyMatch("FULL_MARATHON"::equals));
     }
@@ -134,7 +143,6 @@ class BadgeServiceTest {
         streak.setCurrent(2);
         streak.setLongest(30);
         when(sportRecordService.myStreak(USER_ID)).thenReturn(streak);
-        when(sportRecordService.myStats(USER_ID)).thenReturn(stats(0L, "0"));
 
         List<BadgeDTO> wall = badgeService.listMyBadges(USER_ID);
 
@@ -149,20 +157,49 @@ class BadgeServiceTest {
         assertFalse(wall.get(0).getUnlocked());
     }
 
-    /** HUNDRED_KM_CLUB：myStats 历史累计总里程维度，进度值超目标时百分比封顶 100 */
+    /** HUNDRED_KM_CLUB：查询只聚合通过态里程，百分比封顶 100。 */
     @Test
     void listMyBadges_totalDistance150_unlocksHundredKmClubAndCapsProgress() {
-        when(sportRecordService.myStats(USER_ID)).thenReturn(stats(0L, "150.00"));
+        SportRecord passed = record(SportType.WALKING, "85.00", LocalDateTime.of(2026, 10, 18, 10, 0));
+        SportRecord repassed = record(SportType.WALKING, "120.00", LocalDateTime.of(2026, 10, 19, 10, 0));
+        repassed.setStatus(RecordStatus.RE_PASSED.getCode());
+        repassed.setVerifiedDistanceKm(new BigDecimal("65.00"));
+        when(sportRecordMapper.selectList(any())).thenReturn(List.of(passed, repassed));
 
         List<BadgeDTO> wall = badgeService.listMyBadges(USER_ID);
 
+        verify(sportRecordMapper).selectList(sportRecordQuery.capture());
+        LambdaQueryWrapper<SportRecord> query = sportRecordQuery.getValue();
+        assertTrue(query.getSqlSegment().contains("status IN"));
+        assertTrue(query.getSqlSelect().contains("verified_distance_km"));
+        assertEquals(Set.of(USER_ID, RecordStatus.PASSED.getCode(), RecordStatus.RE_PASSED.getCode()),
+                new HashSet<>(query.getParamNameValuePairs().values()));
         ArgumentCaptor<UserBadge> captor = ArgumentCaptor.forClass(UserBadge.class);
-        verify(userBadgeMapper).insert(captor.capture());
-        assertEquals("HUNDRED_KM_CLUB", captor.getValue().getBadgeCode());
+        verify(userBadgeMapper, times(2)).insert(captor.capture());
+        assertEquals("HUNDRED_KM_CLUB", captor.getAllValues().get(1).getBadgeCode());
         BadgeDTO hundred = wall.get(6);
         assertTrue(hundred.getUnlocked());
         assertEquals(100, hundred.getProgressPct());
         assertEquals(new BigDecimal("150.00"), hundred.getCurrentValue());
+    }
+
+    @Test
+    void listMyBadges_verifiedZeroDoesNotMeetDistanceMilestonesUsingSubmittedMileage() {
+        LocalDateTime daytime = LocalDateTime.of(2026, 10, 18, 10, 0);
+        SportRecord legacy = record(SportType.WALKING, "99.00", daytime);
+        SportRecord verifiedZero = record(SportType.RUNNING, "55.00", daytime);
+        verifiedZero.setVerifiedDistanceKm(new BigDecimal("0.00"));
+        when(sportRecordMapper.selectList(any())).thenReturn(List.of(legacy, verifiedZero));
+
+        List<BadgeDTO> wall = badgeService.listMyBadges(USER_ID);
+
+        BadgeDTO hundred = wall.get(6);
+        assertEquals(new BigDecimal("99.00"), hundred.getCurrentValue());
+        assertFalse(hundred.getUnlocked());
+        assertFalse(wall.get(1).getUnlocked());
+        ArgumentCaptor<UserBadge> captor = ArgumentCaptor.forClass(UserBadge.class);
+        verify(userBadgeMapper).insert(captor.capture());
+        assertEquals("FIRST_STEP", captor.getValue().getBadgeCode());
     }
 
     /** CYCLING_MASTER：单次骑行 30 公里维度（跑步里程碑不受骑行里程影响） */
@@ -174,8 +211,8 @@ class BadgeServiceTest {
         List<BadgeDTO> wall = badgeService.listMyBadges(USER_ID);
 
         ArgumentCaptor<UserBadge> captor = ArgumentCaptor.forClass(UserBadge.class);
-        verify(userBadgeMapper).insert(captor.capture());
-        assertEquals("CYCLING_MASTER", captor.getValue().getBadgeCode());
+        verify(userBadgeMapper, times(2)).insert(captor.capture());
+        assertEquals("CYCLING_MASTER", captor.getAllValues().get(1).getBadgeCode());
         assertTrue(wall.get(7).getUnlocked());
         assertFalse(wall.get(1).getUnlocked());
     }
@@ -189,8 +226,8 @@ class BadgeServiceTest {
         badgeService.listMyBadges(USER_ID);
 
         ArgumentCaptor<UserBadge> captor = ArgumentCaptor.forClass(UserBadge.class);
-        verify(userBadgeMapper).insert(captor.capture());
-        assertEquals("NIGHT_RUNNER", captor.getValue().getBadgeCode());
+        verify(userBadgeMapper, times(2)).insert(captor.capture());
+        assertEquals("NIGHT_RUNNER", captor.getAllValues().get(1).getBadgeCode());
     }
 
     /** NIGHT_RUNNER 窗口下界：21:00 含端点解锁；且距离恰达 5.00 满足「5km 以上」 */
@@ -201,7 +238,7 @@ class BadgeServiceTest {
 
         badgeService.listMyBadges(USER_ID);
 
-        verify(userBadgeMapper).insert(any(UserBadge.class));
+        verify(userBadgeMapper, times(2)).insert(any(UserBadge.class));
     }
 
     /** NIGHT_RUNNER 窗口外：05:00（不含）与 20:59（不含）的记录均不满足夜间窗口 */
@@ -213,7 +250,9 @@ class BadgeServiceTest {
 
         badgeService.listMyBadges(USER_ID);
 
-        verify(userBadgeMapper, never()).insert(any(UserBadge.class));
+        ArgumentCaptor<UserBadge> captor = ArgumentCaptor.forClass(UserBadge.class);
+        verify(userBadgeMapper).insert(captor.capture());
+        assertEquals("FIRST_STEP", captor.getValue().getBadgeCode());
     }
 
     /** 夜间 04:59 仍属窗口（<5 小时），恰达 5.00 解锁 */
@@ -224,7 +263,7 @@ class BadgeServiceTest {
 
         badgeService.listMyBadges(USER_ID);
 
-        verify(userBadgeMapper).insert(any(UserBadge.class));
+        verify(userBadgeMapper, times(2)).insert(any(UserBadge.class));
     }
 
     /** 达成判定统一 >= 口径：单次跑步恰为 10.00 解锁 TEN_KM_RUN（不含 HALF） */
@@ -236,8 +275,8 @@ class BadgeServiceTest {
         List<BadgeDTO> wall = badgeService.listMyBadges(USER_ID);
 
         ArgumentCaptor<UserBadge> captor = ArgumentCaptor.forClass(UserBadge.class);
-        verify(userBadgeMapper).insert(captor.capture());
-        assertEquals("TEN_KM_RUN", captor.getValue().getBadgeCode());
+        verify(userBadgeMapper, times(2)).insert(captor.capture());
+        assertEquals("TEN_KM_RUN", captor.getAllValues().get(1).getBadgeCode());
         assertTrue(wall.get(1).getUnlocked());
         assertFalse(wall.get(2).getUnlocked());
     }
@@ -253,7 +292,8 @@ class BadgeServiceTest {
         persisted.setIsEquipped(1);
         persisted.setUnlockedAt(UNLOCKED_AT);
         when(userBadgeMapper.selectList(any())).thenReturn(List.of(persisted));
-        when(sportRecordService.myStats(USER_ID)).thenReturn(stats(1L, "3.20"));
+        when(sportRecordMapper.selectList(any())).thenReturn(
+                List.of(record(SportType.RUNNING, "3.20", LocalDateTime.of(2026, 10, 18, 10, 0))));
 
         List<BadgeDTO> wall = badgeService.listMyBadges(USER_ID);
 
@@ -272,7 +312,8 @@ class BadgeServiceTest {
         winner.setBadgeCode("FIRST_STEP");
         winner.setIsEquipped(0);
         winner.setUnlockedAt(UNLOCKED_AT);
-        when(sportRecordService.myStats(USER_ID)).thenReturn(stats(1L, "3.20"));
+        when(sportRecordMapper.selectList(any())).thenReturn(
+                List.of(record(SportType.RUNNING, "3.20", LocalDateTime.of(2026, 10, 18, 10, 0))));
         when(userBadgeMapper.insert(any(UserBadge.class))).thenThrow(new DuplicateKeyException("uk_user_badge"));
         when(userBadgeMapper.selectOne(any())).thenReturn(winner);
 
@@ -397,14 +438,7 @@ class BadgeServiceTest {
         record.setSportType(sportType.getCode());
         record.setDistance(new BigDecimal(distance));
         record.setStartTime(startTime);
-        record.setStatus(2);
+        record.setStatus(RecordStatus.PASSED.getCode());
         return record;
-    }
-
-    private MyStatsDTO stats(long passCount, String totalDistance) {
-        MyStatsDTO stats = new MyStatsDTO();
-        stats.setPassCount(passCount);
-        stats.setTotalDistance(new BigDecimal(totalDistance));
-        return stats;
     }
 }

@@ -61,6 +61,7 @@ public class AppealReconcileService {
     private final AppealMapper appealMapper;
     private final RecordApi recordApi;
     private final RedissonClient redissonClient;
+    private long beforeAppealId = Long.MAX_VALUE;
 
     /**
      * 兜底对账一轮：批扫终判申诉单 → 逐行核对修复（单行失败不阻断批内其余）。
@@ -85,7 +86,7 @@ public class AppealReconcileService {
             return;
         }
         try {
-            List<Appeal> batch = appealMapper.selectFinalizedBatch(BATCH_LIMIT);
+            List<Appeal> batch = appealMapper.selectFinalizedBatch(beforeAppealId, BATCH_LIMIT);
             int repaired = 0;
             int skipped = 0;
             for (Appeal appeal : batch) {
@@ -96,11 +97,12 @@ public class AppealReconcileService {
                         skipped++;
                     }
                 } catch (Exception e) {
-                    // 单行 Feign 异常/非 0 响应 → 记日志继续批内其余（下轮重扫自愈）
+                    // 单行失败不阻塞扫描，下一完整轮次重试。
                     log.error("申诉终判对账单行修复失败：appealId={}, recordId={}",
                             appeal.getId(), appeal.getRecordId(), e);
                 }
             }
+            beforeAppealId = batch.size() < BATCH_LIMIT ? Long.MAX_VALUE : batch.getLast().getId();
             log.info("申诉终判对账完成：扫描 {} 条，修复 {} 条，跳过 {} 条",
                     batch.size(), repaired, skipped);
         } finally {

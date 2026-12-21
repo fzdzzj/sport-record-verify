@@ -1,6 +1,7 @@
 package com.sportverify.api.record;
 
 import com.sportverify.api.record.dto.LikeDTO;
+import com.sportverify.api.record.dto.LeaderboardRecordSource;
 import com.sportverify.api.record.dto.LikeRequestDTO;
 import com.sportverify.api.record.dto.RecordWithPointsDTO;
 import com.sportverify.api.record.dto.SportRecordDTO;
@@ -13,6 +14,8 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
+
+import java.util.List;
 
 /**
  * record-service Feign 契约（record-api，接口与实现分离）。
@@ -41,6 +44,13 @@ public interface RecordApi {
      */
     @GetMapping("/records/{recordId}")
     Result<SportRecordDTO> getRecord(@PathVariable("recordId") Long recordId);
+
+    @GetMapping("/leaderboard-sources/{recordId}")
+    Result<LeaderboardRecordSource> leaderboardSource(@PathVariable("recordId") Long recordId);
+
+    @GetMapping("/leaderboard-sources")
+    Result<List<Long>> leaderboardSourceIds(@RequestParam("afterId") long afterId,
+                                            @RequestParam("limit") int limit);
 
     /**
      * 一次性拉取记录详情与全部轨迹点（聚合契约，供 verify 校验输入）。

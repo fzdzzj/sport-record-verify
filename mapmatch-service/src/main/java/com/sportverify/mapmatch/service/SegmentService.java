@@ -9,8 +9,11 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -49,6 +52,7 @@ public class SegmentService {
 
     /** 累计距离相对误差容差：|累计 - 标称| / 标称 ≤ 25%（防跳点/抄近道假完赛） */
     static final double DISTANCE_TOLERANCE_RATIO = 0.25;
+    private static final double FORMAL_CORRIDOR_METERS = 60;
 
     /** 粗筛外扩半径（米）：轨迹外接矩形向外扩该距离再进 GIST 索引，吸收 GPS 抖动 */
     private static final double COARSE_RADIUS_METERS = 50;
@@ -68,6 +72,22 @@ public class SegmentService {
     private static final String SEGMENT_CANDIDATE_SQL =
             "SELECT id, name, sport_type, distance_m, ST_AsText(geom) AS geom_wkt FROM segment "
                     + "WHERE ST_DWithin(geom, ST_MakeEnvelope(?, ?, ?, ?, 4326), ?) ORDER BY id";
+
+    private static final String FORMAL_CANDIDATE_SQL = """
+            SELECT id, version, name, sport_type, distance_m, ST_AsText(geom) AS geom_wkt
+            FROM (
+                SELECT id, version, name, sport_type, distance_m, geom, active_from,
+                       'infinity'::timestamptz AS active_until
+                FROM segment
+                UNION ALL
+                SELECT segment_id, version, name, sport_type, distance_m, geom, active_from, active_until
+                FROM segment_history
+            ) definitions
+            CROSS JOIN (SELECT ?::timestamptz AS started_at) activity
+            WHERE started_at >= active_from AND started_at < active_until
+              AND ST_DWithin(geom, ST_MakeEnvelope(?, ?, ?, ?, 4326), ?)
+            ORDER BY id
+            """;
 
     /** 赛段列表查询（不含几何）：sportType 非空时追加 WHERE 过滤 */
     private static final String SEGMENT_LIST_SQL =
@@ -160,15 +180,45 @@ public class SegmentService {
      * @return 命中的赛段成果列表（可为空）
      */
     public List<SegmentEffortDTO> matchSegments(SegmentMatchRequestDTO request) {
+        return match(request, false);
+    }
+
+    @Transactional
+    public List<SegmentEffortDTO> matchFormalSegments(SegmentMatchRequestDTO request) {
+        // Wait for a concurrent definition change before taking the snapshot used for ranking.
+        jdbcTemplate.execute("LOCK TABLE segment IN SHARE MODE");
+        return match(request, true);
+    }
+
+    public Long currentVersion(long segmentId) {
+        List<Long> versions = jdbcTemplate.queryForList("SELECT version FROM segment WHERE id = ?", Long.class, segmentId);
+        return versions.isEmpty() ? null : versions.getFirst();
+    }
+
+    public List<Long> versions(long segmentId) {
+        return jdbcTemplate.queryForList("""
+                SELECT version FROM segment WHERE id = ?
+                UNION ALL
+                SELECT version FROM segment_history WHERE segment_id = ?
+                ORDER BY version DESC
+                """, Long.class, segmentId, segmentId);
+    }
+
+    private List<SegmentEffortDTO> match(SegmentMatchRequestDTO request, boolean formal) {
         List<MapMatchPointDTO> points = request == null ? null : request.getPoints();
         if (points == null || points.isEmpty()) {
             return List.of();
         }
+        // Persisted point timestamps use epoch milliseconds, including for offline uploads.
+        Long startedAt = points.getFirst().getTs();
+        if (formal && (startedAt == null || startedAt <= 0)) {
+            return List.of();
+        }
         double[] bbox = trackBbox(points);
-        List<SegmentCandidate> candidates = fetchCandidates(bbox, request.getSportType());
+        List<SegmentCandidate> candidates = fetchCandidates(bbox, request.getSportType(), formal ? startedAt : null);
         List<SegmentEffortDTO> efforts = new ArrayList<>();
         for (SegmentCandidate candidate : candidates) {
-            SegmentEffortDTO effort = matchOne(candidate, points, request.getRecordId(), request.getUserId());
+            SegmentEffortDTO effort = matchOne(candidate, points, request.getRecordId(), request.getUserId(), formal);
             if (effort != null) {
                 efforts.add(effort);
             }
@@ -179,13 +229,18 @@ public class SegmentService {
     }
 
     /** 候选赛段获取：GIST 粗筛（外接矩形外扩 {@value #COARSE_RADIUS_METERS}m）；库失联/表空回退预置兜底。 */
-    private List<SegmentCandidate> fetchCandidates(double[] bbox, Integer sportType) {
+    private List<SegmentCandidate> fetchCandidates(double[] bbox, Integer sportType, Long startedAt) {
         List<SegmentCandidate> candidates = new ArrayList<>();
+        boolean formal = startedAt != null;
         boolean dbFailed = false;
         try {
             double radiusDeg = COARSE_RADIUS_METERS / DEG_FACTOR;
-            List<java.util.Map<String, Object>> rows = jdbcTemplate.queryForList(
-                    SEGMENT_CANDIDATE_SQL, bbox[0], bbox[1], bbox[2], bbox[3], radiusDeg);
+            List<java.util.Map<String, Object>> rows = formal
+                    ? jdbcTemplate.queryForList(FORMAL_CANDIDATE_SQL,
+                            Instant.ofEpochMilli(startedAt).atOffset(ZoneOffset.UTC),
+                            bbox[0], bbox[1], bbox[2], bbox[3], radiusDeg)
+                    : jdbcTemplate.queryForList(SEGMENT_CANDIDATE_SQL,
+                            bbox[0], bbox[1], bbox[2], bbox[3], radiusDeg);
             for (java.util.Map<String, Object> row : rows) {
                 Object wkt = row.get("geom_wkt");
                 if (wkt == null) {
@@ -193,6 +248,9 @@ public class SegmentService {
                 }
                 SegmentCandidate c = new SegmentCandidate();
                 c.id = ((Number) row.get("id")).longValue();
+                if (formal) {
+                    c.version = ((Number) row.get("version")).longValue();
+                }
                 c.name = (String) row.get("name");
                 Object st = row.get("sport_type");
                 c.sportType = st == null ? 1 : ((Number) st).intValue();
@@ -201,9 +259,12 @@ public class SegmentService {
                 candidates.add(c);
             }
         } catch (DataAccessException e) {
+            if (formal) {
+                throw e;
+            }
             dbFailed = true;
         }
-        if (dbFailed || candidates.isEmpty()) {
+        if (!formal && (dbFailed || candidates.isEmpty())) {
             candidates.addAll(presetCandidates(bbox));
         }
         if (sportType != null) {
@@ -240,7 +301,7 @@ public class SegmentService {
      * recordId/userId 由请求上下文透传（命中成果供 leaderboard 上报直接使用）。
      */
     private SegmentEffortDTO matchOne(SegmentCandidate candidate, List<MapMatchPointDTO> points,
-                                      Long recordId, Long userId) {
+                                      Long recordId, Long userId, boolean formal) {
         double[] start = candidate.coords[0];
         double[] end = candidate.coords[candidate.coords.length - 1];
         int si = -1;
@@ -278,9 +339,13 @@ public class SegmentService {
             return null;
         }
         double cumulative = 0;
+        double[][][] corridor = {candidate.coords};
         for (int k = si; k < sj; k++) {
             MapMatchPointDTO a = points.get(k);
             MapMatchPointDTO b = points.get(k + 1);
+            if (formal && (!validFormalPair(a, b) || !withinCorridor(a, corridor) || !withinCorridor(b, corridor))) {
+                return null;
+            }
             if (a.getLat() == null || a.getLng() == null || b.getLat() == null || b.getLng() == null) {
                 continue;
             }
@@ -293,6 +358,8 @@ public class SegmentService {
         }
         SegmentEffortDTO effort = new SegmentEffortDTO();
         effort.setSegmentId(candidate.id);
+        effort.setSegmentVersion(candidate.version);
+        effort.setSegmentLengthMeters(candidate.distanceMeters);
         effort.setSegmentName(candidate.name);
         effort.setRecordId(recordId);
         effort.setUserId(userId);
@@ -301,6 +368,16 @@ public class SegmentService {
         effort.setEndTime(pe.getTs());
         effort.setAvgSpeed(cumulative / elapsedSeconds);
         return effort;
+    }
+
+    private static boolean validFormalPair(MapMatchPointDTO a, MapMatchPointDTO b) {
+        return a.getTs() != null && b.getTs() != null && b.getTs() > a.getTs()
+                && b.getTs() - a.getTs() <= 30_000L && a.getLat() != null && a.getLng() != null
+                && b.getLat() != null && b.getLng() != null;
+    }
+
+    private static boolean withinCorridor(MapMatchPointDTO point, double[][][] corridor) {
+        return MapMatchService.nearestProjection(point.getLat(), point.getLng(), corridor, FORMAL_CORRIDOR_METERS) != null;
     }
 
     // ==================== 几何与解析工具 ====================
@@ -372,6 +449,7 @@ public class SegmentService {
 
     /** 候选赛段（精匹入参）：库行或预置赛段的统一内存形态 */
     private static class SegmentCandidate {
+        Long version;
         /** 赛段 ID */
         private long id;
 

@@ -1,0 +1,248 @@
+# leaderboard 独立库投影双实例：正式回退路径与兼容模式演练
+
+> **正式回退路径已改为 `scripts/leaderboard/rollback-path.mjs`**：`leaderboard-current` 与
+> `leaderboard-rollback` 都运行在独立库投影模式，共享 `leaderboard_db`、Redis 和 consumer group，
+> 回退只切 Nacos 的 `leaderboard-service` 持久化指针（或替换为同等合格的旧镜像）。
+> 操作交接见 [handoff-to-B](../../work/mailbox/verification/leaderboard-rollback-path-2026-12-21/handoff-to-B.md)，
+> 实测报告见 [report](../../work/mailbox/verification/leaderboard-rollback-path-2026-12-21/report.md)。
+> 旧的 `compat` 轨（`projection=false`、旧 `VERIFIED/REJECTED`）会关闭赛段投影，版本化赛段读为空，
+> **不能作为正式赛段回退目标**；下面旧双轨脚本只保留作个人/跑团过渡与基线回填参考。
+
+## 正式回退路径（2026-12-21 实栈验证）
+
+```powershell
+# 仅操作新建的隔离项目/端口；先计划不启动任何容器
+$env:LB_ROLL_PROJECT = 'sports-lbroll-20261221a'   # 新演练请换唯一后缀
+$env:LB_ROLL_PORT_OFFSET = '0'
+node scripts/leaderboard/rollback-path.mjs plan
+node scripts/leaderboard/rollback-path.mjs up
+node scripts/leaderboard/rollback-path.mjs baseline      # 当前榜 + 赛段 v1 历史榜/v2 当前榜
+node scripts/leaderboard/rollback-path.mjs rollback      # 启动回退实例、就绪、只切 Nacos 指针、回退后新成绩
+node scripts/leaderboard/rollback-path.mjs interrupt     # 指针删除中断恢复
+node scripts/leaderboard/rollback-path.mjs duplicate     # 重复版本事件 + 迟到拒绝重放
+node scripts/leaderboard/rollback-path.mjs dual-write    # 两实例同时消费写入（单次计分）
+node scripts/leaderboard/rollback-path.mjs backlog       # 停两实例造积压：先 MQ 后 scheduler 接管追平
+node scripts/leaderboard/rollback-path.mjs down
+```
+
+真实环境启动参数、指针切换命令与就绪判定见
+[rollback-env.example](rollback-env.example)、[rollback-readiness.sql](rollback-readiness.sql) 和
+[nacos-pointer.mjs](nacos-pointer.mjs)。必须设置 `LEADERBOARD_CACHE_L1_ENABLED=false`、两个实例共享同一
+`leaderboard_db` + Redis + consumer group，并让真实实例分别注册为 `leaderboard-current` /
+`leaderboard-rollback`（`leaderboard-service` 只保留一个 `ephemeral=false` 的 pointer）。
+`nacos-pointer.mjs set` 只有查到唯一且健康、启用的目标实例才退出成功。切完仍需通过网关请求计数确认流量已转到目标实例。演练脚本会记录 MQ 消费进度，操作切换前还要按交接文档核对积压、在途消息和不合格的 ACTIVE 贡献。
+
+本次两个角色使用同一镜像，已完成回退路径验证。不同版本的共享投影验收仍需两份合格且可追溯的镜像。
+
+## 旧兼容模式 → 独立库双轨/切流/冷启动演练（过渡参考）
+
+本脚本只用于个人榜和跑团榜的旧 `compat` → `proj` 迁移/回填/冷启动演练：同一批上游业务事件同时进入两条
+leaderboard 投影，按记录核对贡献账、版本、结算时间、活动日期/周归属、日报、个人榜、跑团榜与成员分。
+脚本不启动 mapmatch；旧 `compat` 轨的赛段能力缺口见
+[segment-compat-finding.json](../../work/mailbox/verification/leaderboard-version-rehearsal-2026-12-21/segment-compat-finding.json)。
+
+## 当前分支实际支持的模式
+
+| 模式 | 数据源 | 开关 | 订阅 | 说明 |
+| --- | --- | --- | --- | --- |
+| 兼容（个人、跑团榜过渡） | `record_db` | `leaderboard.projection.enabled=false`、`rocketmq.record-status.legacy-results=true` | `VERIFIED \|\| REJECTED`（旧判定事件） | 直接读 `record_db.sport_record` 与 `record_db.leaderboard_contribution`。旧事件触发读当前状态，回撤时 SQL 再核对资格。正式赛段投影停用 |
+| 独立库（目标） | `leaderboard_db` | `leaderboard.projection.enabled=true`、`LEADERBOARD_MYSQL_SCHEMA=leaderboard_db` | `RECORD_STATUS_CHANGED \|\| RECORD_VISIBILITY_CHANGED \|\| CLUB_CONTRIBUTION_CHANGED` | 状态事件只作唤醒，持有记录锁后按 `RecordStatusChanged.recordVersion` 重读版本化源 API 并写本地读模型；删除写 tombstone |
+
+事件版本：`RecordStatusChanged.recordVersion` 与 `sport_record.version` 比较；旧状态事件不会覆盖更高版本的源快照。
+核定里程口径：两种模式都使用 `COALESCE(verified_distance_km, distance)`。
+
+镜像核对结论（2026-12-21，`docker image inspect` + 镜像内 `app.jar` 类字符串核对）：
+
+- `sport-verify-leaderboard-service:latest`（两个月前基线）的 `SportRecordMapper` 只查 `distance`，没有
+  `verified_distance_km`。它是**按申报里程结算**的旧二进制，不能当作核定里程口径下的等价回滚目标。
+- `sports-v2-review/leaderboard-service:snapshot` / `:phase2` 是上一轮中途构建物，含 `COALESCE(verified_distance_km, distance)`，
+  但缺少/早于当前投影修复，未纳入本轮等价回滚与混版本结论。
+- 本轮两轨使用同一镜像及不同部署参数。独立的镜像盘点审计了 9 个候选构建，仅整合版通过静态门禁，混版本未启动。见 [版本审计](../../work/mailbox/verification/leaderboard-version-rehearsal-2026-12-21/report.md)。
+
+## 前置条件
+
+- Docker Desktop 可用，Node.js 22。
+- 先从当前源码打包各模块（不跑测试）：
+
+```bash
+mvn -B -ntp -o -s .mvn-settings.xml -DskipTests package
+```
+
+脚本默认使用独立项目 `sports-lbdual`、独立端口（网关 `31380`、兼容榜单 `31384`、独立库榜单 `31385`、
+Nacos `31848/32848`、MySQL `32306`、两个 Redis `32379/32380`），运行态文件只写入
+`.trae/tmp/leaderboard-dual-track/`，证据写入
+`work/mailbox/verification/leaderboard-dual-track/`。
+
+脚本启动前会断言上述端口空闲、当前没有同名 state，只操作名称以 `sports-lbdual-` 开头的容器；
+不会读取或改写其他 Compose 栈。若默认项目已存在，先执行 `down`。
+
+## 可复跑步骤
+
+```bash
+# 1) 建隔离栈：MySQL、Nacos、RocketMQ、gateway/user/record/verify、leaderboard-compat
+#    proj Redis/实例此时不启动；随后由 baseline 阶段启动
+node scripts/leaderboard/dual-track.mjs up
+
+# 2) 兼容实例作为当前生产，经真实网关生成历史基线；
+#    将 record_db 的贡献/日报/跑团锚点回填到 leaderboard_db，
+#    启动 leaderboard-proj，通过版本化源 API 回填 sport_record，等结算重建积分与团名
+node scripts/leaderboard/dual-track.mjs baseline
+
+# 3) 两轨同时接收同一批增量：普通通过/拒绝、申诉改判、删除、活动后换团、重复投递；
+#    比较结算前、结算后、重复投递后（确认消费完成）的贡献、分数和结算时间
+node scripts/leaderboard/dual-track.mjs verify
+
+# 4) 把 Nacos 的 leaderboard-service 指针从 compat 切到 proj（不重启任何业务服务），
+#    经网关发送切流后增量并核对两轨
+node scripts/leaderboard/dual-track.mjs cutover
+
+# 5) 只把 leaderboard-service 指针切回仍在运行的同版本 compat 实例；
+#    校验镜像/容器未变，发送回滚后增量并核对两轨
+node scripts/leaderboard/dual-track.mjs rollback
+
+# 6) 独立库冷启动验收：停 record-service，清空 proj 自己的 Redis，
+#    只重启 leaderboard-proj；核对个人分、跑团总分/周榜/成员分、团名全部恢复
+node scripts/leaderboard/dual-track.mjs cold-start
+
+# 7) 仅清理本项目容器和命名卷（保留证据文件）
+node scripts/leaderboard/dual-track.mjs down
+```
+
+每个子命令把状态保存在 `.trae/tmp/leaderboard-dual-track/state.json`，因此可按顺序单步执行、
+失败后保留现场排查；重新演练必须先 `down` 再 `up`。
+
+辅助命令：
+
+- 设置 `LB_DUAL_EVIDENCE_DIR` 可把本次复验输出写到独立目录，保留已有证据。
+- 并行隔离演练时为每次演练设置不同的 `LB_DUAL_PROJECT`、`LB_DUAL_PORT_OFFSET` 和证据目录。不同项目各自保存运行态。
+- `node scripts/leaderboard/dual-track.mjs plan`：只生成并打印隔离 Compose 计划与端口占用，不启动容器。
+- `LB_DUAL_KEEP_ON_FAILURE=1 node scripts/leaderboard/dual-track.mjs up`：启动失败时保留现场；
+  待容器恢复健康后执行 `node scripts/leaderboard/dual-track.mjs resume` 继续完成 up 的注册/探活步骤。
+- `node scripts/leaderboard/dual-track.mjs recompare`：用已保存的快照重新计算各阶段 diff（含
+  `settled_at` 秒级差异与孤儿锚点明细）。
+- `baseline`/`verify`/`cutover` 支持在已有 state 上重跑：已生成的记录不会重复创建，只重做等待与核对。
+
+## 双轨隔离与路由
+
+- 两个 leaderboard 实例：
+  - `leaderboard-compat`：数据源 `record_db`，消费组 `lb-dual-compat-record-status-group`，
+    Redis `redis-compat`，Nacos 服务名 `leaderboard-compat`，端口 `31384`。
+  - `leaderboard-proj`：数据源 `leaderboard_db`（使用仅授权本 schema DML 的 `lb_dual_*` 账号），
+    消费组 `lb-dual-proj-record-status-group`，Redis `redis-proj`，Nacos 服务名 `leaderboard-proj`，端口 `31385`。
+- 网关路由 `lb://leaderboard-service` 指向 Nacos 中名为 `leaderboard-service` 的**持久化指针实例**；
+  脚本通过 Nacos OpenAPI 把该指针切到某个 track 的容器 IP:8084，并检查网关请求计数只落在目标实例上。
+  这样两轨的可辨识发现路由不混流量，切流/回滚也不需要重启其他服务或 leaderboard 进程。
+
+## 证据文件与口径
+
+`work/mailbox/verification/leaderboard-dual-track/` 下会生成：
+
+- `stack.json`：项目、端口、镜像 ID、两轨部署参数。
+- `baseline-compat.json` / `baseline-proj.json` / `baseline.diff.json`：
+  历史基线回填后两轨的贡献账、日报、跑团锚点、Redis ZSet/Hash、直接 HTTP 读面与逐字段差异。
+- `verify-before-settle.json` / `verify-settled.json` / `verify-final.json` 及对应 `.diff.json`：
+  同一增量批次的结算前/后/最终核对。
+- `version-safe-replay.json`：两种格式的迟到拒绝事件重放，旧格式按事件 ID 确认消费完成后核对活跃贡献、分数和原结算时间。
+  `duplicate-delivery.json` 保留修复前兼容实例回滚并重新盖章的历史证据。
+- `cutover*.json` / `rollback*.json`：切流/回滚后的指针、镜像 ID、记录与两轨差异。
+- `cold-start.json` / `cold-start.diff.json`：冷启动前后 DB 期望值、Redis 重建值、团名、容器状态检查。
+
+差异字段口径：
+
+- `settled_at` 是各实例自己结算任务首次盖章的时间，两轨独立调度可能相差数秒；差异报告同时记录
+  精确时间（`timingDiffs`）和按日/周归属的比较。基线是整表拷贝，精确值应一致。
+- 兼容实例根据本库现态处理旧事件。独立库实例根据版本化源 API 刷新本地快照，同时同步可见性、跑团和赛段投影。
+- 兼容实例的删除回撤依赖记录服务直调 `rollbackContribution` 与定时对账；影子兼容实例对切流后删除的
+  收敛需要一轮结算，所以 `cutover`/`rollback` 阶段会同时触发两轨结算再比较。
+
+## 已验证范围与剩余缺口
+
+- 已验证（实栈）：同镜像两种部署模式下，个人榜与跑团榜的双轨基线、增量、入口切换与回退；
+  独立库最小权限账号只获 `leaderboard_db` DML；冷启动在 `record-service` 停止时只靠
+  `leaderboard_db` + user-service 团名权威接口恢复分数与团名。
+- 仅单测覆盖：各服务既有单测与子 agent 1 补充的团名恢复单测（见验证记录）。
+- 正式赛段回退不再走兼容轨：改用上面的独立库投影双实例路径，共享 `leaderboard_db` + Redis + consumer group，已用真实 mapmatch 验证当前榜、`?version=1` 历史榜、`?version=2` 当前榜、回退后新成绩入榜与 v1 历史榜不被覆盖；详见 [report](../../work/mailbox/verification/leaderboard-rollback-path-2026-12-21/report.md)。旧兼容轨的赛段缺口见 [赛段审计](../../work/mailbox/verification/leaderboard-version-rehearsal-2026-12-21/segment-compat-finding.json)。
+- 不同二进制仍必须先通过镜像门禁再验收混版本；本次只验证同一镜像的回退路径，且不同版本不可退回到 `compat`。远端 CI 待验证。
+
+## 旧兼容拓扑的混版本演练（含 mapmatch/PostGIS 与持续流量）
+
+此入口用于复现 `record_db` 兼容轨回到旧榜单时的业务差异。正式共享投影尚待接入两份按角色固定的镜像。最终旧拓扑演练跑完 14 个阶段，记录了 8 条失败断言。见[混版本报告](../../work/mailbox/verification/leaderboard-mixed-version-2026-12-21/report.md)。
+
+`mixed-version-acceptance.mjs` 在全新隔离项目中跑完
+`迁移 → 基线 → 增量/迟到拒绝 → 正式赛段全生命周期 → 持续流量 → 切流 → 只回滚榜单`
+并在切流前、切流后、回退后核对个人榜、跑团榜、正式赛段默认榜、`?version=1/2` 历史榜、
+逐记录核定里程/贡献状态/`settled_at`/日报归期/赛段版本，输出路由计数与容器启动时间。
+它不改共享脚本：复用 `dual-track.mjs` 的断言，在 `.trae/tmp/` 生成带隔离补丁的运行副本，
+并吸收 `smoke-record-workflow.mjs` 的 PostGIS 路网/赛段版本/隐私/删除递补断言。
+
+```powershell
+# 1) 从干净快照提交构建六个不可变镜像（记录 git SHA、JAR 哈希、image ID）
+node scripts/leaderboard/build-release-images.mjs `
+  --evidence-dir work/mailbox/verification/<run>/source-build --label N+1-候选
+
+# 2) 严格 plan：两个镜像都必须通过静态门禁且 image ID 不同；否则退出码 1 并写 preflight.json
+$env:LB_ACCEPT_PROJECT = 'sports-lbmix-<new>'
+$env:LB_ACCEPT_PORT_OFFSET = '5200'          # 十个端口整体错开，plan 逐个检查空闲
+$env:LB_ACCEPT_EVIDENCE_DIR = 'D:\code\sports\work\mailbox\verification\<run>\plan'
+$env:LB_ACCEPT_OLD_IMAGE = '<N 的不可变 image ID 或本地引用>'
+$env:LB_ACCEPT_NEW_IMAGE = 'sha256:<N+1 的 image ID>'
+$env:LB_ACCEPT_SOURCE_ROOT = 'D:\code\sports\.trae\tmp\release-source-<N+1 sha12>' # build 输出
+$env:LB_ACCEPT_IMAGES_MANIFEST = 'work/mailbox/verification/<run>/source-build/image-manifest.json'
+node scripts/leaderboard/mixed-version-acceptance.mjs plan
+
+# 3) 旧拓扑演练（仅当上一步通过；新项目名/端口/证据目录）
+node scripts/leaderboard/mixed-version-acceptance.mjs run
+
+# 4) 无合格 N 时用本地真实候选验证切换机制：必须显式加 --candidate-mode，
+#    报告与 preflight.json 会标记为未发布本地候选、非等价回滚证据
+node scripts/leaderboard/mixed-version-acceptance.mjs run --candidate-mode
+
+# 仅清理本项目的容器/卷（证据保留）
+node scripts/leaderboard/mixed-version-acceptance.mjs down
+```
+
+隔离项：项目 `sports-lbmix-*`；独立端口（网关 31380+offset、compat 31384+offset、
+proj 31385+offset、mapmatch 31386+offset、Nacos 31848/32848+offset、MySQL 32306+offset、
+PostGIS 32307+offset、两套 Redis 32379/32380+offset）；独立 MySQL 三库与 `leaderboard_db`；
+独立 `redis-compat`/`redis-proj`；消费组 `<project>-<track>-record-status-group` 与
+`<project>-<track>-service-group`；真实 PostGIS 16-3.4 + mapmatch-service（R5 路网版本
+`mixed-acceptance-v1`）；真实 RocketMQ；网关 `APP_AUTH_ENABLED=true`，全部业务请求经 JWT 校验。
+`compat` 轨使用 OLD 镜像（`record_db`、旧结果事件）；`proj` 轨使用 NEW 镜像
+（`leaderboard_db`、版本化源 API 与赛段投影）。`leaderboard_db` 账号只获本 schema DML。
+
+证据位于 `LB_ACCEPT_EVIDENCE_DIR`：
+
+- `preflight.json` / `plan-output.txt` / `compose-plan.sanitized.json`：镜像审计、门禁失败项、端口、隔离拓扑。
+- `image-runtime.json` / `containers-*.txt` / `rollback-scope.json`：各阶段容器镜像 ID 与 `StartedAt`。
+- `logs/migrate-run1.log`、`logs/migrate-run2.log`、`migration-contract.json`：迁移双跑、列/表、最小权限实测。
+- `fixtures/`：路网 SQL、赛段 SQL、mapmatch 响应、P1–P5 赛段夹具。
+- `snapshots/*.json` / `ledgers/*.json` / `anchors-*.json`：每阶段双轨 DB/Redis/API/赛段原始快照与逐记录账本。
+- `traffic-requests.jsonl` / `traffic-ledger.json` / `traffic-summary.json`：持续流量逐条请求与双轨核对。
+- `routing/*.json`：网关请求前后两轨 Prometheus 计数、Nacos 指针、目标容器镜像。
+- `late-rejection-after-rollback.json`、`post-rollback-new-record.json`、`rollback-scope.json`。
+- `failed-assertions.json`、`pipeline-result.json`：全部失败断言与最终状态。
+
+回退路径接入：脚本把 `compat` 轨的固定部署参数集中生成在 runner 的 `makeLeaderboard('compat', …)`；
+可通过 `LB_ACCEPT_COMPAT_ENV_JSON` 注入 A 提供的回退路径开关/配置（JSON 对象）。如果 A 的回退路径
+改变了模式（例如在独立库投影模式内只回退版本、或 compat 保留赛段投影），需同步更新该补丁处的
+schema/Redis/消费组/开关，并重跑严格 `plan` 与全量 `run`。当前默认拓扑（compat 关闭投影）下，
+正式赛段默认榜与 `?version=` 历史榜在切流前与回退后必然失败——这是预期阻塞证据，不是合格回退。
+
+`--same-image`（或 `LB_ACCEPT_SAME_IMAGE=1`）单独记录同镜像双模式；它不满足混版本条件，
+不得与两个不同 image ID 的混版本结论混写。
+
+## 正式回退路径（A 交接，替代 compat 回退）
+
+A 的交接见 [`work/mailbox/verification/leaderboard-rollback-path-2026-12-21/handoff-to-B.md`](../../work/mailbox/verification/leaderboard-rollback-path-2026-12-21/handoff-to-B.md)：
+`scripts/leaderboard/rollback-path.mjs` 用 `leaderboard-current` / `leaderboard-rollback` 两个实例，
+两者都 `LEADERBOARD_PROJECTION_ENABLED=true`、`LEADERBOARD_MYSQL_SCHEMA=leaderboard_db`、
+`ROCKETMQ_RECORD_STATUS_LEGACY_RESULTS=false`、`LEADERBOARD_CACHE_L1_ENABLED=false`，共享
+`leaderboard_db`、同一 Redis 与同一 RocketMQ consumer group，回退只切换 Nacos `leaderboard-service`
+的 `ephemeral=false` 持久化指针。**compat（`projection=false`、`record_db`）只能作个人榜/跑团过渡，
+不能作为正式赛段回退。**
+
+因此本目录 `mixed-version-acceptance.mjs` 默认 `compat` 回退拓扑的失败结果只用于复现旧路径阻塞；
+正式混版本验收应在 A 的共享投影拓扑上跑。该脚本的 `LB_ACCEPT_COMPAT_ENV_JSON` 钩子仅能注入 compat
+环境变量，不能把兼容轨变成共享库投影实例；需要给 runner/断言增加 `current`/`rollback` 角色模式
+（或给 A 的 `rollback-path.mjs` 增加按角色各自 image ID 的入口）。严格门禁仍要求两个不同且都合格的
+可追溯镜像，没有合格 N 时不得宣告混版本通过。

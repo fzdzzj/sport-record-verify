@@ -34,24 +34,31 @@
 
       <!-- 运动指标卡片（TASK-245 B22）：类型/里程/时长/配速 + 可见性原地切换（仅本人可编辑） -->
       <a-card v-if="detail" size="small" class="mb-4" title="运动指标">
-        <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+        <div class="grid grid-cols-2 md:grid-cols-5 gap-4">
           <div>
             <div class="text-xs text-gray-500">运动类型</div>
             <div class="font-medium">{{ sportTypeLabel(detail.sportType) }}</div>
           </div>
           <div>
-            <div class="text-xs text-gray-500">里程</div>
-            <div class="font-medium">{{ distanceLabel }}</div>
+            <div class="text-xs text-gray-500">申报里程</div>
+            <div class="font-medium">{{ submittedDistanceLabel }}</div>
+          </div>
+          <div>
+            <div class="text-xs text-gray-500">核定里程</div>
+            <div class="font-medium">{{ verifiedDistanceLabel }}</div>
           </div>
           <div>
             <div class="text-xs text-gray-500">耗时</div>
             <div class="font-medium">{{ durationLabel }}</div>
           </div>
           <div>
-            <div class="text-xs text-gray-500">平均配速</div>
+            <div class="text-xs text-gray-500">申报平均配速</div>
             <div class="font-medium">{{ paceLabel }}</div>
           </div>
         </div>
+        <p v-if="detail.verifiedDurationSeconds != null && detail.validCoverageRatio != null" class="mt-3 text-sm text-gray-600">
+          核定时长 {{ detail.verifiedDurationSeconds }} 秒 · 有效采样时间覆盖 {{ Math.round(detail.validCoverageRatio * 100) }}%
+        </p>
         <div class="mt-3 flex items-center gap-2">
           <span class="text-xs text-gray-500">可见性：</span>
           <a-select
@@ -335,29 +342,26 @@
         </p>
       </div>
 
-      <!-- 赛段冲刺成果（TASK-272）：挂载期两段式匹配命中的经典赛段，成绩幂等上报后回填 PR/KOM 判定 -->
       <div v-if="segmentEfforts.length" class="mt-4">
-        <div class="mb-1 text-sm font-medium">🏁 赛段冲刺成果 (Segment Efforts)</div>
+        <div class="mb-1 text-sm font-medium">赛段匹配预览</div>
         <div
           v-for="e in segmentEfforts"
           :key="e.segmentId"
           class="flex flex-wrap items-center gap-2 border border-gray-200 rounded p-2 mb-2"
         >
           <span class="font-medium">{{ e.segmentName || `赛段 #${e.segmentId}` }}</span>
-          <a-tag v-if="e.isKom" color="gold">👑 KOM（全场第一）</a-tag>
-          <a-tag v-else-if="e.isPr" color="green">PR（个人最好）</a-tag>
           <span class="text-gray-600">完赛耗时 {{ formatElapsed(e.elapsedSeconds) }}</span>
           <span class="text-gray-600">均速 {{ formatAvgSpeed(e.avgSpeed) }}</span>
-          <a-button size="small" type="link" @click="openSegmentBoard(e)">查看赛段 KOM 榜</a-button>
+          <a-button size="small" type="link" @click="openSegmentBoard(e)">查看历史上报</a-button>
         </div>
-        <p class="text-xs text-gray-500">
-          赛段成绩上报为幂等口径：服务端仅在新成绩优于个人最好成绩（PR）时写榜，PR/KOM 以服务端判定回填为准。
-        </p>
+        <p class="text-xs text-gray-500">预览仅供参考，赛段上报已暂停。</p>
       </div>
     </a-card>
 
-    <!-- 赛段 KOM 榜弹窗（TASK-272）：耗时升序，rank 1 即擂主（KOM 👑） -->
     <a-modal v-model:open="segmentBoardOpen" :title="boardTitle" :footer="null">
+      <p class="mb-2 text-xs text-gray-500">
+        {{ segmentBoard.some(entry => entry.verified) ? '按赛段当前版本核验的正式成绩。' : '以下为历史上报耗时，未经核验。' }}
+      </p>
       <a-spin :spinning="boardLoading">
         <a-alert v-if="boardError" type="error" :message="boardError" />
         <a-table
@@ -393,7 +397,6 @@ import {
   getRecordSplits,
   matchSegments,
   getSegmentLeaderboard,
-  submitSegmentEffort,
   getTrackComparison,
   type TrackPointDTO,
   type VerificationResultDTO,
@@ -438,9 +441,14 @@ function sportTypeLabel(code: number): string {
   return m[code] || `UNKNOWN(${code})`
 }
 
-const distanceLabel = computed(() => {
+const submittedDistanceLabel = computed(() => {
   const d = detail.value?.distance
   return d == null ? '—' : `${Number(d).toFixed(2)} km`
+})
+
+const verifiedDistanceLabel = computed(() => {
+  const d = detail.value?.verifiedDistanceKm
+  return d == null ? '暂无核定值' : `${Number(d).toFixed(2)} km`
 })
 
 const durationLabel = computed(() => {
@@ -986,7 +994,7 @@ const elevationPolyline = computed(() => {
   return coords.join(' ')
 })
 
-// ===== 赛段冲刺成果（TASK-272 路段挑战与赛段刷榜）=====
+// ===== 赛段预览与历史上报 =====
 const segmentEfforts = ref<SegmentEffortDTO[]>([])
 const segmentBoardOpen = ref(false)
 const segmentBoard = ref<SegmentLeaderboardDTO[]>([])
@@ -995,14 +1003,13 @@ const boardError = ref('')
 const activeSegment = ref<SegmentEffortDTO | null>(null)
 
 const boardTitle = computed(() =>
-  `赛段 KOM 榜${activeSegment.value?.segmentName ? '：' + activeSegment.value.segmentName : ''}`,
+  `${segmentBoard.value.some(entry => entry.verified) ? '赛段正式成绩' : '赛段历史上报'}${activeSegment.value?.segmentName ? '：' + activeSegment.value.segmentName : ''}`,
 )
 
 const boardColumns = [
-  { title: 'rank', dataIndex: 'rank', key: 'rank' },
-  { title: 'nickname', dataIndex: 'nickname', key: 'nickname' },
+  { title: '名次', dataIndex: 'rank', key: 'rank' },
+  { title: '昵称', dataIndex: 'nickname', key: 'nickname' },
   { title: '耗时', key: 'elapsed' },
-  { title: '配速', dataIndex: 'paceFormatted', key: 'paceFormatted' },
 ]
 
 /** 秒 → x时x分x秒（与详情耗时口径一致） */
@@ -1022,36 +1029,19 @@ function formatAvgSpeed(avgSpeed?: number): string {
   return `${(avgSpeed * 3.6).toFixed(1)} km/h`
 }
 
-/**
- * 挂载期赛段匹配（TASK-272）：有轨迹点即异步两段式匹配，命中成果逐条幂等上报
- * （服务端仅在其优于个人最好成绩 PR 时写榜，重放/重访不重复计数）并以响应回填
- * isPr/isKom 判定；任一环节失败静默降级——赛段能力缺失不影响轨迹/配速主渲染。
- */
+/** 基于当前轨迹计算预览。匹配失败时仍可查看原始轨迹。 */
 async function loadSegmentEfforts() {
   segmentEfforts.value = []
   if (!points.value.length) return
   try {
     const res = await matchSegments({ recordId: Number(recordId.value), points: points.value })
-    const efforts = res.data || []
-    const judged = await Promise.allSettled(
-      efforts.map(async (e) => {
-        try {
-          const r = await submitSegmentEffort(e.segmentId, e)
-          return { ...e, ...(r.data || {}) }
-        } catch {
-          return e // 上报失败仅缺 PR/KOM 标识，成果本身照常展示
-        }
-      }),
-    )
-    segmentEfforts.value = judged
-      .map((s) => (s.status === 'fulfilled' ? s.value : null))
-      .filter((x): x is SegmentEffortDTO => x !== null)
+    segmentEfforts.value = res.data || []
   } catch {
     segmentEfforts.value = []
   }
 }
 
-/** 打开该赛段 KOM 榜弹窗（打开时拉取，耗时升序，rank 1 即擂主） */
+/** 打开弹窗时拉取历史上报。 */
 async function openSegmentBoard(e: SegmentEffortDTO) {
   activeSegment.value = e
   segmentBoardOpen.value = true
@@ -1092,7 +1082,7 @@ async function load() {
       allPoints = allPoints.concat(nextBatch)
     }
     points.value = allPoints
-    // 赛段匹配（TASK-272）：有轨迹点即异步匹配 + 幂等上报，失败静默降级不阻断主渲染
+    // 轨迹准备完成后计算赛段预览。
     void loadSegmentEfforts()
     // 公里分段切片（TASK-273）：有轨迹点即异步调取 /splits，失败降级本地切片，不阻断主渲染
     void loadSplits()

@@ -1,8 +1,12 @@
 package com.sportverify.record.service;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.sportverify.api.leaderboard.LeaderboardApi;
 import com.sportverify.api.record.RecordStatus;
 import com.sportverify.api.user.UserApi;
+import com.sportverify.api.user.UserApiFallback;
 import com.sportverify.api.user.dto.ClubDTO;
 import com.sportverify.common.exception.BizException;
 import com.sportverify.common.result.Result;
@@ -11,9 +15,14 @@ import com.sportverify.record.entity.ClubDistanceContribution;
 import com.sportverify.record.entity.SportRecord;
 import com.sportverify.record.mapper.ClubDistanceContributionMapper;
 import com.sportverify.record.mapper.SportRecordMapper;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 
 import java.math.BigDecimal;
 import java.time.DayOfWeek;
@@ -25,10 +34,13 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -59,6 +71,8 @@ class ClubDistanceSettleServiceTest {
     private ClubDistanceContributionMapper clubDistanceContributionMapper;
     private UserApi userApi;
     private LeaderboardApi leaderboardApi;
+    private PlatformTransactionManager transactionManager;
+    private SimpleTransactionStatus transactionStatus;
     private ClubDistanceSettleService service;
 
     @BeforeEach
@@ -67,8 +81,12 @@ class ClubDistanceSettleServiceTest {
         clubDistanceContributionMapper = mock(ClubDistanceContributionMapper.class);
         userApi = mock(UserApi.class);
         leaderboardApi = mock(LeaderboardApi.class);
+        transactionManager = mock(PlatformTransactionManager.class);
+        transactionStatus = new SimpleTransactionStatus();
+        when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
         service = new ClubDistanceSettleService(
-                sportRecordMapper, clubDistanceContributionMapper, userApi, leaderboardApi);
+                sportRecordMapper, clubDistanceContributionMapper, userApi, leaderboardApi, transactionManager);
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), SportRecord.class);
     }
 
     private static SportRecord record(String distanceKm) {
@@ -117,6 +135,122 @@ class ClubDistanceSettleServiceTest {
                 ArgumentCaptor.forClass(LeaderboardApi.ClubDistancePayload.class);
         verify(leaderboardApi).recordClubDistance(cap.capture());
         return cap.getValue();
+    }
+
+    @Test
+    void outboxLookupFallbackRetriesWithoutWritingAnchor() {
+        stubRecord("3.4");
+        UserApi fallback = new UserApiFallback().create(new IllegalStateException("user unavailable"));
+        when(userApi.getClubByUserId(USER_ID)).thenReturn(fallback.getClubByUserId(USER_ID), null)
+                .thenThrow(new IllegalStateException("transport error"));
+
+        assertThrows(BizException.class, () -> service.settleFromOutbox(RECORD_ID, RecordStatus.PASSED.getCode()));
+        assertThrows(BizException.class, () -> service.settleFromOutbox(RECORD_ID, RecordStatus.PASSED.getCode()));
+        assertThrows(IllegalStateException.class,
+                () -> service.settleFromOutbox(RECORD_ID, RecordStatus.PASSED.getCode()));
+        verifyNoInteractions(clubDistanceContributionMapper, leaderboardApi, transactionManager);
+    }
+
+    @Test
+    void outboxSuccessfulLookupWithoutClubCompletesWithoutWritingAnchor() {
+        stubRecord("3.4");
+        when(userApi.getClubByUserId(USER_ID)).thenReturn(Result.success(null));
+
+        service.settleFromOutbox(RECORD_ID, RecordStatus.PASSED.getCode());
+
+        verifyNoInteractions(clubDistanceContributionMapper, leaderboardApi, transactionManager);
+    }
+
+    @Test
+    void outboxVerifiedZeroDoesNotCreditSubmittedMileage() {
+        SportRecord verifiedZero = record("50.00");
+        verifiedZero.setVerifiedDistanceKm(new BigDecimal("0.00"));
+        when(sportRecordMapper.selectById(RECORD_ID)).thenReturn(verifiedZero);
+
+        service.settleFromOutbox(RECORD_ID, RecordStatus.PASSED.getCode());
+
+        verifyNoInteractions(userApi, clubDistanceContributionMapper, leaderboardApi, transactionManager);
+    }
+
+    @Test
+    void outboxCreditsVerifiedMileageWhenDifferentFromSubmittedMileage() {
+        SportRecord verified = record("50.00");
+        verified.setVerifiedDistanceKm(new BigDecimal("2.50"));
+        when(sportRecordMapper.selectById(RECORD_ID)).thenReturn(verified);
+        when(sportRecordMapper.selectOne(any())).thenReturn(verified);
+        stubClub();
+        when(clubDistanceContributionMapper.insertIgnore(any())).thenReturn(1);
+
+        service.settleFromOutbox(RECORD_ID, RecordStatus.PASSED.getCode());
+
+        assertEquals(2500d, capturePayload().getDistanceMeters());
+    }
+
+    @Test
+    void outboxCreditChecksCurrentStatusAfterClubLookup() {
+        stubRecord("3.4");
+        stubClub();
+        SportRecord latest = record("3.4");
+        latest.setStatus(RecordStatus.RE_CONFIRMED.getCode());
+        when(sportRecordMapper.selectOne(any())).thenReturn(latest);
+
+        service.settleFromOutbox(RECORD_ID, RecordStatus.PASSED.getCode());
+
+        verify(transactionManager).commit(transactionStatus);
+        verifyNoInteractions(clubDistanceContributionMapper, leaderboardApi);
+    }
+
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void outboxOldRejectionCannotReverseCurrentPassingRecord() {
+        SportRecord latest = record("3.4");
+        latest.setStatus(RecordStatus.RE_PASSED.getCode());
+        when(sportRecordMapper.selectOne(any())).thenReturn(latest);
+
+        service.settleFromOutbox(RECORD_ID, RecordStatus.RE_CONFIRMED.getCode());
+
+        ArgumentCaptor<LambdaQueryWrapper<SportRecord>> lockQuery =
+                (ArgumentCaptor) ArgumentCaptor.forClass(LambdaQueryWrapper.class);
+        verify(sportRecordMapper).selectOne(lockQuery.capture());
+        assertTrue(lockQuery.getValue().getSqlSegment().contains("FOR UPDATE"));
+        assertTrue(lockQuery.getValue().getParamNameValuePairs().containsValue(RECORD_ID));
+        verifyNoInteractions(userApi, clubDistanceContributionMapper, leaderboardApi);
+    }
+
+    @Test
+    void outboxAnchorFailureRollsBackAndRemainsRetryable() {
+        stubRecord("3.4");
+        stubClub();
+        when(sportRecordMapper.selectOne(any())).thenReturn(record("3.4"));
+        when(clubDistanceContributionMapper.insertIgnore(any()))
+                .thenThrow(new DataAccessResourceFailureException("db unavailable"));
+
+        assertThrows(DataAccessResourceFailureException.class,
+                () -> service.settleFromOutbox(RECORD_ID, RecordStatus.PASSED.getCode()));
+        verify(transactionManager).rollback(transactionStatus);
+        verify(transactionManager, never()).commit(any());
+        verifyNoInteractions(leaderboardApi);
+    }
+
+    @Test
+    void outboxCommitsAnchorBeforeBestEffortProjection() {
+        stubRecord("3.4");
+        stubClub();
+        when(sportRecordMapper.selectOne(any())).thenReturn(record("3.4"));
+        when(clubDistanceContributionMapper.insertIgnore(any())).thenReturn(1);
+        when(leaderboardApi.recordClubDistance(any()))
+                .thenThrow(new BizException(ResultCode.LEADERBOARD_SERVICE_UNAVAILABLE));
+
+        assertDoesNotThrow(() -> service.settleFromOutbox(RECORD_ID, RecordStatus.PASSED.getCode()));
+
+        InOrder order = inOrder(userApi, transactionManager, sportRecordMapper,
+                clubDistanceContributionMapper, leaderboardApi);
+        order.verify(userApi).getClubByUserId(USER_ID);
+        order.verify(transactionManager).getTransaction(any());
+        order.verify(sportRecordMapper).selectOne(any());
+        order.verify(clubDistanceContributionMapper).insertIgnore(any());
+        order.verify(transactionManager).commit(transactionStatus);
+        order.verify(leaderboardApi).recordClubDistance(any());
     }
 
     private ClubDistanceContribution captureAnchor() {

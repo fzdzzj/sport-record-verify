@@ -79,10 +79,12 @@ export function pageOneDistanceSum(): number {
   return sum
 }
 
-/** 全量 25 条总里程：5+(i%7) 对 i=0..24 求和（对齐 /my/stats 服务端全量聚合口径，TASK-233） */
+/** 通过与复审通过的旧记录累计里程。夹具缺少核定值，使用对应申报值。 */
 export function totalDistanceSum(): number {
   let sum = 0
-  for (let i = 0; i < 25; i++) sum += 5 + (i % 7)
+  for (let i = 0; i < 25; i++) {
+    if (i % 8 === 2 || i % 8 === 5) sum += 5 + (i % 7)
+  }
   return sum
 }
 
@@ -131,7 +133,7 @@ function dailyDistancesMap(): Record<string, number> {
     const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
     byDay[key] = 0
   }
-  // 25 条夹具全部归集到基准日（简化：单日聚合窗口内各记录里程），键保证存在
+  // 通过记录归集到基准日，键保证存在。
   byDay[base] = totalDistanceSum()
   return byDay
 }

@@ -46,6 +46,10 @@ public class VerifyDegradeService {
     private final RecordEventProducer recordEventProducer;
     private final VerifyApi verifyApi;
 
+    // 每个状态独立扫描。页尾回卷，进程重启时从头重新核对。
+    private long afterStuckId;
+    private long afterManualId;
+
     /** 滞留阈值（秒）：VERIFYING 超过该时长触发补偿（本地演示 120s，生产建议 300s+） */
     @Value("${record.verify-degrade.stuck-seconds:120}")
     private long stuckSeconds;
@@ -109,8 +113,10 @@ public class VerifyDegradeService {
             List<SportRecord> stuck = sportRecordMapper.selectList(new LambdaQueryWrapper<SportRecord>()
                     .eq(SportRecord::getStatus, RecordStatus.VERIFYING.getCode())
                     .lt(SportRecord::getCreatedAt, threshold)
+                    .gt(SportRecord::getId, afterStuckId)
                     .orderByAsc(SportRecord::getId)
                     .last("LIMIT " + SCAN_LIMIT));
+            afterStuckId = nextCursor(stuck);
             if (!stuck.isEmpty()) {
                 log.warn("发现滞留 VERIFYING 记录 {} 条（超 {}s），开始补偿", stuck.size(), stuckSeconds);
                 for (SportRecord record : stuck) {
@@ -133,8 +139,10 @@ public class VerifyDegradeService {
             // 2) 转人工记录自愈（verify 恢复后按终判对账收敛；每轮限量，避免恢复瞬间重放风暴）
             List<SportRecord> manual = sportRecordMapper.selectList(new LambdaQueryWrapper<SportRecord>()
                     .eq(SportRecord::getStatus, RecordStatus.MANUAL_REVIEW.getCode())
+                    .gt(SportRecord::getId, afterManualId)
                     .orderByAsc(SportRecord::getId)
                     .last("LIMIT " + SCAN_LIMIT));
+            afterManualId = nextCursor(manual);
             if (!manual.isEmpty()) {
                 try {
                     verifyApi.health().getData();
@@ -155,5 +163,9 @@ public class VerifyDegradeService {
         } finally {
             TraceIds.clear();
         }
+    }
+
+    private static long nextCursor(List<SportRecord> page) {
+        return page.size() < SCAN_LIMIT ? 0 : page.getLast().getId();
     }
 }

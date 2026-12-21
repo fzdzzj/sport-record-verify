@@ -1,6 +1,14 @@
 package com.sportverify.leaderboard.mq;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import org.springframework.beans.factory.annotation.Autowired;
+
+import java.time.Duration;
+import java.time.LocalDateTime;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sportverify.api.event.RecordStatusChanged;
 import com.sportverify.api.event.RecordVerifyEvents;
 import com.sportverify.api.event.VerifyEventDTO;
 import com.sportverify.common.trace.TraceIds;
@@ -51,13 +59,19 @@ import java.util.concurrent.TimeUnit;
 @Component
 @RequiredArgsConstructor
 public class LeaderboardEventConsumer {
+    private MeterRegistry meterRegistry;
+
+    @Autowired
+    public void setMeterRegistry(MeterRegistry meterRegistry) {
+        this.meterRegistry = meterRegistry;
+    }
 
     /** 消费失败最大重投次数：超次由 broker 转入 {@code %DLQ%leaderboard-consumer-group}（MQ 原生重试） */
     private static final int MAX_RECONSUME_TIMES = 3;
     /** 去重键 TTL（小时） */
     private static final long DEDUP_TTL_HOURS = 24;
     /** 订阅表达式：VERIFIED 入榜 / REJECTED 回滚（含改判驳回 REVERSED 语义，见 RecordVerifyEvents） */
-    private static final String SUBSCRIBE_TAGS =
+    private static final String LEGACY_TAGS =
             RecordVerifyEvents.TAG_VERIFIED + " || " + RecordVerifyEvents.TAG_REJECTED;
 
     private final LeaderboardService leaderboardService;
@@ -68,8 +82,14 @@ public class LeaderboardEventConsumer {
 
     @Value("${rocketmq.name-server:127.0.0.1:9876}")
     private String nameServer;
-    @Value("${rocketmq.leaderboard.consumer.group:leaderboard-consumer-group}")
+    @Value("${rocketmq.leaderboard.consumer.group:leaderboard-record-status-group}")
     private String consumerGroup;
+
+    @Value("${rocketmq.record-status.legacy-results:false}")
+    private boolean legacyResults;
+    /** 回退预热副本可关闭 MQ 消费，只保留读面；接管时先开启消费，再开启定时任务。 */
+    @Value("${leaderboard.mq.consumer.enabled:true}")
+    private boolean mqEnabled = true;
 
     private DefaultMQPushConsumer consumer;
     private ScheduledExecutorService reconnectScheduler;
@@ -77,6 +97,10 @@ public class LeaderboardEventConsumer {
     /** 启动时创建并启动消费者；namesrv 未就绪时进入后台自动重连（不阻断服务启动） */
     @PostConstruct
     public void init() {
+        if (!mqEnabled) {
+            log.info("榜单事件消费者已停用（leaderboard.mq.consumer.enabled=false），仅提供读面/投影校验");
+            return;
+        }
         String ns = resolveNameServer();
         try {
             startConsumer(ns);
@@ -114,7 +138,7 @@ public class LeaderboardEventConsumer {
         c.start();
         this.consumer = c;
         log.info("榜单事件消费者已启动：topic={}, tags={}, group={}, namesrv={}",
-                RecordVerifyEvents.TOPIC, SUBSCRIBE_TAGS, consumerGroup, ns);
+                RecordVerifyEvents.TOPIC, subscriptionTags(), consumerGroup, ns);
     }
 
     /**
@@ -131,7 +155,7 @@ public class LeaderboardEventConsumer {
         // 与原先自建计数「count > 3 进自建 DLQ」逐数等价（都是消费 4 次后入死信）
         c.setMaxReconsumeTimes(MAX_RECONSUME_TIMES);
         c.setConsumeFromWhere(ConsumeFromWhere.CONSUME_FROM_FIRST_OFFSET);
-        c.subscribe(RecordVerifyEvents.TOPIC, SUBSCRIBE_TAGS);
+        c.subscribe(RecordVerifyEvents.TOPIC, subscriptionTags());
         c.registerMessageListener(new MessageListenerConcurrently() {
             @Override
             public ConsumeConcurrentlyStatus consumeMessage(List<MessageExt> msgs, ConsumeConcurrentlyContext ctx) {
@@ -148,6 +172,11 @@ public class LeaderboardEventConsumer {
             }
         });
         return c;
+    }
+
+    private String subscriptionTags() {
+        return legacyResults ? LEGACY_TAGS : String.join(" || ", RecordStatusChanged.TAG,
+                RecordStatusChanged.VISIBILITY_TAG, RecordStatusChanged.CLUB_TAG);
     }
 
     /** 关闭消费者与重连调度器（服务停机释放连接） */
@@ -167,6 +196,17 @@ public class LeaderboardEventConsumer {
         TraceIds.put(traceId);
         try {
             String body = new String(message.getBody(), StandardCharsets.UTF_8);
+            if (RecordStatusChanged.isProjectionTag(message.getTags())) {
+                RecordStatusChanged event = objectMapper.readValue(body, RecordStatusChanged.class);
+                leaderboardService.projectRecordStatus(event.recordId(), event.recordVersion());
+                log.info("版本化榜单事件处理完成：tag={}, eventId={}, recordId={}, recordVersion={}",
+                        message.getTags(), event.eventId(), event.recordId(), event.recordVersion());
+                observeProjectionDelay(event);
+                return;
+            }
+            if (!legacyResults) {
+                return;
+            }
             VerifyEventDTO event;
             try {
                 event = objectMapper.readValue(body, VerifyEventDTO.class);
@@ -183,13 +223,13 @@ public class LeaderboardEventConsumer {
                     log.info("重复榜单事件已消费过，跳过：eventId={}", event.getEventId());
                     return;
                 }
-                // 2) 按 eventType 分发：VERIFIED 入榜 / REJECTED 回滚（锚点行状态机兜底幂等）
+                // 2) 旧消息不携带记录版本，只用来触发当前状态投影。
                 log.info("消费榜单事件：eventType={}, eventId={}, recordId={}, traceId={}",
                         event.getEventType(), event.getEventId(), event.getRecordId(), traceId);
-                if (RecordVerifyEvents.EVENT_VERIFIED.equals(event.getEventType())) {
-                    leaderboardService.applyVerified(event.getRecordId());
-                } else if (RecordVerifyEvents.EVENT_REJECTED.equals(event.getEventType())) {
-                    leaderboardService.rollbackOnRejected(event.getRecordId());
+                if (RecordVerifyEvents.EVENT_VERIFIED.equals(event.getEventType())
+                        || RecordVerifyEvents.EVENT_REJECTED.equals(event.getEventType())) {
+                    leaderboardService.projectRecordStatus(event.getRecordId(), 0);
+                    log.info("旧榜单事件投影完成：eventId={}, recordId={}", event.getEventId(), event.getRecordId());
                 } else {
                     log.warn("未知榜单事件类型，跳过：eventId={}, eventType={}",
                             event.getEventId(), event.getEventType());
@@ -202,6 +242,17 @@ public class LeaderboardEventConsumer {
             }
         } finally {
             TraceIds.clear();
+        }
+    }
+
+    private void observeProjectionDelay(RecordStatusChanged event) {
+        if (meterRegistry == null || event.occurredAt() == null) {
+            return;
+        }
+        Duration delay = Duration.between(event.occurredAt(), LocalDateTime.now());
+        if (!delay.isNegative()) {
+            Timer.builder("leaderboard.record.projection.delay").publishPercentileHistogram()
+                    .register(meterRegistry).record(delay);
         }
     }
 

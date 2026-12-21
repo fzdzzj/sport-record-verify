@@ -44,6 +44,8 @@ rules:
   - !SINGLE
     tables:
       - ds0.sport_record
+      - ds0.record_event_outbox
+      - ds0.club_distance_contribution
       - ds0.record_like
       - ds0.sport_goal
       - ds0.user_badge

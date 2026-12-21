@@ -28,6 +28,8 @@ public class SegmentEffortDTO implements Serializable {
 
     /** 赛段 ID */
     private Long segmentId;
+    private Long segmentVersion;
+    private Double segmentLengthMeters;
 
     /** 赛段名（leaderboard 侧不掌握赛段元数据，上报回执中为 null） */
     private String segmentName;

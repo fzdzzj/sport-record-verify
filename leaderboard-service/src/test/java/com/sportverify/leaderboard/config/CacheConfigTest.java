@@ -174,6 +174,23 @@ class CacheConfigTest {
     }
 
     @Test
+    void l1DisabledLeavesProcessLocalCacheUnusedAndObservesSharedL2Eviction() {
+        ConcurrentMapCacheManager l1 = new ConcurrentMapCacheManager(OVERALL_CACHE);
+        ConcurrentMapCacheManager l2 = new ConcurrentMapCacheManager(OVERALL_CACHE);
+        CacheConfig.HierarchicalCacheManager manager =
+                new CacheConfig.HierarchicalCacheManager(l1, l2, false);
+        Cache hierarchical = manager.getCache(OVERALL_CACHE);
+
+        hierarchical.put("k", "v");
+        assertThat(l1.getCache(OVERALL_CACHE).get("k")).isNull();
+        assertThat(l2.getCache(OVERALL_CACHE).get("k").get()).isEqualTo("v");
+
+        // 另一个实例清空共享 L2 后，本实例必须立即未命中，不能返回进程内旧值
+        l2.getCache(OVERALL_CACHE).evict("k");
+        assertThat(hierarchical.get("k")).isNull();
+    }
+
+    @Test
     void valueLoaderHitsL2BeforeGoingToSource() {
         StubbedLayers layers = new StubbedLayers();
         Cache hierarchical = layers.manager.getCache(OVERALL_CACHE);

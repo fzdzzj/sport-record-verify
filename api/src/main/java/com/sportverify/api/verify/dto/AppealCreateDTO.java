@@ -12,7 +12,7 @@ import java.io.Serializable;
 /**
  * 创建申诉单 DTO（verify-api 契约）。
  *
- * <p>record-service 在 REJECTED → APPEALING 迁移前经 verify-api 调用；
+ * <p>record-service 受理申诉后经 verify-api 调用；
  * record_id 唯一，重复创建幂等返回既有申诉单。userId 由 record 侧服务端权威填充
  * （不信任调用方入参），故不做必填约束。</p>
  */

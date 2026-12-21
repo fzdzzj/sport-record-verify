@@ -1,0 +1,150 @@
+[
+  {
+    "number": 1,
+    "category": "记录",
+    "task": "用户级幂等与真实申诉窗口",
+    "steps": [
+      {
+        "step": "实现指纹和存量兼容迁移",
+        "completed": true
+      },
+      {
+        "step": "在迁移后隔离栈验证并发、跨用户、内容冲突和 35 天前补传后的申诉",
+        "completed": true
+      },
+      {
+        "step": "在真实栈验证申诉受理跨截止、归档、审核服务故障及记录进程重启",
+        "completed": true
+      }
+    ],
+    "passes": true
+  },
+  {
+    "number": 2,
+    "category": "校验",
+    "task": "核定指标与判定溯源",
+    "steps": [
+      {
+        "step": "保存执行快照和出入参证据",
+        "completed": true
+      },
+      {
+        "step": "验证核定时长、覆盖率、实际规则快照与测试路网版本",
+        "completed": true
+      },
+      {
+        "step": "用上海 OSM 切片验证闭环、多圈、折返、城市步道、骑行和 R5 降级",
+        "completed": true
+      },
+      {
+        "step": "鉴权隔离栈导入莫干山 OSM 路网，验证古道、盘山弯与铺装骑行道合成样本的预期终态和 R5 在线证据",
+        "completed": true
+      },
+      {
+        "step": "补代表性实采用户轨迹与山地 R5 HIT 负例，验证误拒和漏检",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 3,
+    "category": "社交",
+    "task": "跑团活动归属与持久点赞",
+    "steps": [
+      {
+        "step": "实现团根锁、成员区间及关系表写入",
+        "completed": true
+      },
+      {
+        "step": "验证迁移双跑、跑团移交及点赞重放与归零",
+        "completed": true
+      },
+      {
+        "step": "在真实栈验证活动跨周、换团、历史团籍及依赖恢复后的入账",
+        "completed": true
+      }
+    ],
+    "passes": true
+  },
+  {
+    "number": 4,
+    "category": "榜单",
+    "task": "独立库与可撤回赛段",
+    "steps": [
+      {
+        "step": "实现快照回填、终态同步及赛段账本",
+        "completed": true
+      },
+      {
+        "step": "验证最小权限、存量贡献时点保存与正式赛段回撤递补",
+        "completed": true
+      },
+      {
+        "step": "清空隔离 Redis 后只重启榜单，从独立库重建个人总榜并逐人核对",
+        "completed": true
+      },
+      {
+        "step": "清除跑团榜缓存后从独立库重建总榜、活动周榜和成员积分",
+        "completed": true
+      },
+      {
+        "step": "补团名权威读源与缓存恢复，演练同二进制的个人榜与跑团榜双轨比对、切流和入口回退",
+        "completed": true
+      },
+      {
+        "step": "让赛段换版后按活动时间分榜，验收历史榜的补传与撤回",
+        "completed": true
+      },
+      {
+        "step": "修复兼容轨旧拒绝重放，在实栈核对积分与 settled_at",
+        "completed": true
+      },
+      {
+        "step": "审计 9 个镜像与兼容轨赛段分支，记录混版本切流门禁的失败项",
+        "completed": true
+      },
+      {
+        "step": "准备可追溯的等价发布二进制及保留正式赛段的回退拓扑，实栈验证混版本切流与只回退榜单",
+        "completed": false
+      },
+      {
+        "step": "以同一镜像的独立库投影双实例实栈验证保留正式赛段的只切指针回退路径（记录 mixedVersionValidated=false 边界）",
+        "completed": true
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 5,
+    "category": "验收",
+    "task": "真实栈与容量指标",
+    "steps": [
+      {
+        "step": "第一阶段应用镜像通过故障和积压回归",
+        "completed": true
+      },
+      {
+        "step": "用进阶镜像验证 101 条积压恢复，并测量 40 条混合样本的阶段时延",
+        "completed": true
+      },
+      {
+        "step": "鉴权开启且 R5 在线，完成混合样本分档压测并记录积压恢复",
+        "completed": true
+      },
+      {
+        "step": "在莫干山 OSM 隔离栈跑 8 档恒定到达率混合负载，记录局部稳定档位与积压恢复",
+        "completed": true
+      },
+      {
+        "step": "验证远端 CI，并在代表性环境进行更长时段的容量回归",
+        "completed": false
+      },
+      {
+        "step": "核对最终候选本地等价门禁与六服务镜像清单，分开记录远端 CI 状态与候选未推送的缺失条件",
+        "completed": true
+      }
+    ],
+    "passes": false
+  }
+]

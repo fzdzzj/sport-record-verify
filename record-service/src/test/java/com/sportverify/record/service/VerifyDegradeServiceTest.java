@@ -1,17 +1,24 @@
 package com.sportverify.record.service;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.sportverify.api.record.RecordStatus;
 import com.sportverify.api.verify.VerifyApi;
 import com.sportverify.common.result.Result;
 import com.sportverify.record.entity.SportRecord;
 import com.sportverify.record.mapper.SportRecordMapper;
 import com.sportverify.record.mq.RecordEventProducer;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.List;
+import java.util.stream.LongStream;
 
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -175,5 +182,39 @@ class VerifyDegradeServiceTest {
         service.compensateStuckVerifying();
 
         verify(recordEventProducer).publishSubmittedSync(2L, 100L);
+    }
+
+    @Test
+    void compensate_advancesAndWrapsIndependentCursorsPastFirstHundred() {
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), "test"), SportRecord.class);
+        int verifying = RecordStatus.VERIFYING.getCode();
+        int manual = RecordStatus.MANUAL_REVIEW.getCode();
+        List<SportRecord> stuckFirst = LongStream.rangeClosed(1, 100).mapToObj(id -> rec(id, verifying)).toList();
+        List<SportRecord> manualFirst = LongStream.rangeClosed(200, 299).mapToObj(id -> rec(id, manual)).toList();
+        when(sportRecordMapper.selectList(any()))
+                .thenReturn(stuckFirst).thenReturn(manualFirst)
+                .thenReturn(List.of(rec(101L, verifying))).thenReturn(List.of(rec(300L, manual)))
+                .thenReturn(List.of()).thenReturn(List.of());
+        when(verifyApi.health()).thenReturn(Result.success());
+        when(recordEventProducer.publishSubmittedSync(anyLong(), anyLong())).thenReturn(true);
+
+        service.compensateStuckVerifying();
+        service.compensateStuckVerifying();
+        service.compensateStuckVerifying();
+
+        verify(recordEventProducer).publishSubmittedSync(101L, 100L);
+        verify(recordEventProducer).publishSubmittedSync(300L, 100L);
+        ArgumentCaptor<LambdaQueryWrapper<SportRecord>> queries = ArgumentCaptor.captor();
+        verify(sportRecordMapper, times(6)).selectList(queries.capture());
+        List<LambdaQueryWrapper<SportRecord>> pages = queries.getAllValues();
+        assertScanAfter(pages.get(2), 100L);
+        assertScanAfter(pages.get(3), 299L);
+        assertScanAfter(pages.get(4), 0L);
+        assertScanAfter(pages.get(5), 0L);
+    }
+
+    private void assertScanAfter(LambdaQueryWrapper<SportRecord> query, long id) {
+        assertTrue(query.getSqlSegment().contains("id > "));
+        assertTrue(query.getParamNameValuePairs().containsValue(id));
     }
 }

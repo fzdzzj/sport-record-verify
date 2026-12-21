@@ -58,13 +58,14 @@ CREATE TABLE IF NOT EXISTS `notification` (
     `content`    VARCHAR(255) DEFAULT NULL COMMENT '内容',
     `is_read`    TINYINT      NOT NULL DEFAULT 0 COMMENT '已读：0 未读，1 已读',
     `dedup_key`  VARCHAR(80)  NOT NULL COMMENT '幂等键：判定事件=MQ eventId；好友=FRIEND_ACCEPTED:{requestId}',
-    `created_at` DATETIME     NOT NULL COMMENT '创建时间',
+    `created_at` DATETIME(3)  NOT NULL COMMENT '业务发生时间',
     `read_at`    DATETIME     DEFAULT NULL COMMENT '已读时间',
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_dedup` (`dedup_key`),
     KEY `idx_user_read` (`user_id`, `is_read`, `id`),
     KEY `idx_user_id` (`user_id`, `id`),
-    KEY `idx_read_created` (`is_read`, `created_at`)
+    KEY `idx_read_created` (`is_read`, `created_at`),
+    KEY `idx_user_created_id` (`user_id`, `created_at`, `id`)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='通知表';
 
@@ -106,3 +107,13 @@ CREATE TABLE IF NOT EXISTS `club_member` (
     KEY `idx_club_role` (`club_id`, `role`)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='跑团成员关系表（一人一团）';
+
+CREATE TABLE IF NOT EXISTS `club_membership_period` (
+    `member_id` BIGINT NOT NULL,
+    `user_id` BIGINT NOT NULL,
+    `club_id` BIGINT NOT NULL,
+    `joined_at` DATETIME(3) NOT NULL,
+    `ended_at` DATETIME(3) DEFAULT NULL,
+    PRIMARY KEY (`member_id`),
+    KEY `idx_membership_user_time` (`user_id`, `joined_at`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;

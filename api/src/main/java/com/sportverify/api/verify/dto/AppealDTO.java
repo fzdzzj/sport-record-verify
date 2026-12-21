@@ -16,7 +16,7 @@ public class AppealDTO implements Serializable {
 
     private static final long serialVersionUID = 1L;
 
-    /** 申诉ID */
+    /** 审核库申诉 ID。记录服务已受理、尚未确认建单时可为空。 */
     private Long id;
 
     /** 申诉的记录 */

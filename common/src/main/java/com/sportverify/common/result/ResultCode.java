@@ -50,6 +50,8 @@ public enum ResultCode {
     APPEAL_STATUS_INVALID(3006, "申诉状态不允许该操作"),
     /** 运动类型非法（枚举外取值，提交接口拒绝，规范「未知类型拒绝」） */
     SPORT_TYPE_INVALID(3007, "运动类型非法"),
+    SUBMISSION_PAYLOAD_CONFLICT(3008, "同一请求编号已用于不同的运动记录"),
+    SUBMISSION_BACKLOG(3009, "正在处理积压记录，请稍后重试"),
 
     // ===== 4xx 依赖服务 / 校验域 =====
     /** 校验服务不可用（已降级转人工） */

@@ -44,9 +44,8 @@ class RecordSplitsServiceTest {
         trackPointMapper = mock(TrackPointMapper.class);
         service = new SportRecordService(sportRecordMapper, trackPointMapper,
                 mock(com.sportverify.record.mapper.TrackPointArchiveMapper.class),
-                mock(com.sportverify.record.mq.RecordEventProducer.class),
+                mock(RecordOutbox.class),
                 mock(com.sportverify.api.verify.VerifyApi.class),
-                mock(VerifyDegradeService.class),
                 mock(com.sportverify.api.user.UserApi.class));
     }
 

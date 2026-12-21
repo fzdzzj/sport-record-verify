@@ -9,6 +9,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -43,6 +45,7 @@ import java.util.List;
 @Service
 @RequiredArgsConstructor
 public class MapMatchService {
+    private static final String DATASET_VERSION_PREFIX = "sports-dataset:";
 
     /** 纬度方向每度米数（WGS84 子午线弧长近似，全球变化 <0.5%，误差可忽略） */
     private static final double METERS_PER_DEG_LAT = 111_320.0;
@@ -78,6 +81,7 @@ public class MapMatchService {
      * @return 偏离指标（matchedRatio / offRoadRatio / avgOffRoadDistance / maxOffRoadDistance /
      *         采样点数 / 原始点数）
      */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public MapMatchResultDTO match(MapMatchRequestDTO request) {
         List<MapMatchPointDTO> raw = request == null ? null : request.getPoints();
         if (raw == null || raw.isEmpty()) {
@@ -90,6 +94,7 @@ public class MapMatchService {
         // 轨迹级预筛 + 逐点垂距：按点序分块，每块一次 bbox 预筛取回候选边，块内各点在 Java 侧
         // 复用同一候选集算垂距。DB 往返数 = 分块数（≤ ceil(采样点 / 分块阈值)），与采样点数无关
         int matched = 0;
+        int samplesWithNearbyRoad = 0;
         double sumDist = 0;
         double maxDist = 0;
         int chunkSize = Math.max(1, props.getPrefilterChunkPoints());
@@ -103,6 +108,9 @@ public class MapMatchService {
                 double dist = distanceToNearestRoad(p.getLat(), p.getLng(), candidates);
                 sumDist += dist;
                 maxDist = Math.max(maxDist, dist);
+                if (dist < props.getSearchRadiusMeters()) {
+                    samplesWithNearbyRoad++;
+                }
                 if (dist <= props.getSnapThresholdMeters()) {
                     matched++;
                 }
@@ -110,13 +118,17 @@ public class MapMatchService {
         }
 
         int n = sampled.size();
+        String metadata = jdbcTemplate.queryForObject(
+                "SELECT obj_description('road_edge'::regclass, 'pg_class')", String.class);
+        String datasetVersion = metadata != null && metadata.startsWith(DATASET_VERSION_PREFIX)
+                ? metadata.substring(DATASET_VERSION_PREFIX.length()) : null;
         MapMatchResultDTO result = new MapMatchResultDTO(
                 (double) matched / n,
                 (double) (n - matched) / n,
                 sumDist / n,
                 maxDist,
                 n,
-                raw.size());
+                raw.size(), samplesWithNearbyRoad, datasetVersion);
         log.info("匹配完成：total={}, sampled={}, matchedRatio={}, offRoadRatio={}, avgOffRoad={}m, maxOffRoad={}m",
                 raw.size(), n, result.getMatchedRatio(), result.getOffRoadRatio(),
                 String.format("%.1f", result.getAvgOffRoadDistance()), String.format("%.1f", result.getMaxOffRoadDistance()));
@@ -208,7 +220,7 @@ public class MapMatchService {
      * @param capMeters 垂距上限（查询半径，米）
      * @return {垂距, 垂足lat, 垂足lng}；无有效投影时 null
      */
-    private static double[] nearestProjection(
+    static double[] nearestProjection(
             final double lat, final double lng,
             final double[][][] coords, final double capMeters) {
         final double metersPerDegLng =

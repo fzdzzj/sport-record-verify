@@ -26,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
@@ -65,6 +66,7 @@ class LeaderboardEventConsumerTest {
         consumer = new LeaderboardEventConsumer(leaderboardService, redissonClient,
                 mapper, mock(RocketMQProperties.class));
         // 消费组名经 @Value 注入，单测手工补（buildConsumer 用它构造原生消费者）
+        ReflectionTestUtils.setField(consumer, "legacyResults", true);
         ReflectionTestUtils.setField(consumer, "consumerGroup", "leaderboard-consumer-group");
     }
 
@@ -84,6 +86,16 @@ class LeaderboardEventConsumerTest {
         DefaultMQPushConsumer c = consumer.buildConsumer("127.0.0.1:9876");
 
         assertEquals(3, c.getMaxReconsumeTimes());
+    }
+
+    @Test
+    void init_skipsMqConsumerWhenDisabledForReadOnlyRollbackReplica() {
+        ReflectionTestUtils.setField(consumer, "mqEnabled", false);
+
+        consumer.init();
+
+        assertEquals(null, ReflectionTestUtils.getField(consumer, "consumer"));
+        assertEquals(null, ReflectionTestUtils.getField(consumer, "reconnectScheduler"));
     }
 
     /** 消费参数：订阅表达式仍覆盖 VERIFIED 与 REJECTED 两个 Tag（抽取观测缝不得改坏订阅） */
@@ -110,27 +122,28 @@ class LeaderboardEventConsumerTest {
 
         verify(leaderboardService, never()).applyVerified(anyLong());
         verify(leaderboardService, never()).rollbackOnRejected(anyLong());
+        verify(leaderboardService, never()).projectRecordStatus(anyLong(), anyInt());
     }
 
-    /** VERIFIED 事件 → 入榜 */
+    /** 旧 VERIFIED 事件触发当前状态投影。 */
     @Test
-    void handleMessage_verified_applyVerified() throws Exception {
+    void handleMessage_verified_projectsCurrentState() throws Exception {
         when(bucket.trySet(anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
 
         ReflectionTestUtils.invokeMethod(consumer, "handleMessage", message(RecordVerifyEvents.EVENT_VERIFIED));
 
-        verify(leaderboardService).applyVerified(1L);
-        verify(leaderboardService, never()).rollbackOnRejected(anyLong());
+        verify(leaderboardService).projectRecordStatus(1L, 0);
     }
 
-    /** REJECTED 事件 → 回滚 */
+    /** 旧 REJECTED 事件触发当前状态投影。 */
     @Test
-    void handleMessage_rejected_rollback() throws Exception {
+    void handleMessage_rejected_projectsCurrentState() throws Exception {
         when(bucket.trySet(anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
 
         ReflectionTestUtils.invokeMethod(consumer, "handleMessage", message(RecordVerifyEvents.EVENT_REJECTED));
 
-        verify(leaderboardService).rollbackOnRejected(1L);
+        verify(leaderboardService).projectRecordStatus(1L, 0);
+        verify(leaderboardService, never()).rollbackOnRejected(anyLong());
         verify(leaderboardService, never()).applyVerified(anyLong());
     }
 
@@ -143,13 +156,14 @@ class LeaderboardEventConsumerTest {
 
         verify(leaderboardService, never()).applyVerified(anyLong());
         verify(leaderboardService, never()).rollbackOnRejected(anyLong());
+        verify(leaderboardService, never()).projectRecordStatus(anyLong(), anyInt());
     }
 
     /** 分发失败 → 删除去重键放行重投并 rethrow；**不**查询自建重试计数键（去双轨） */
     @Test
     void handleMessage_failure_neverConsultsSelfBuiltRetryKey() throws Exception {
         when(bucket.trySet(anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
-        doThrow(new RuntimeException("入榜失败")).when(leaderboardService).applyVerified(1L);
+        doThrow(new RuntimeException("入榜失败")).when(leaderboardService).projectRecordStatus(1L, 0);
 
         assertThrows(RuntimeException.class,
                 () -> ReflectionTestUtils.invokeMethod(consumer, "handleMessage",
@@ -163,7 +177,7 @@ class LeaderboardEventConsumerTest {
     @Test
     void handleMessage_failureAfterSelfBuiltThreshold_rethrows() throws Exception {
         when(bucket.trySet(anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
-        doThrow(new RuntimeException("回滚失败")).when(leaderboardService).rollbackOnRejected(1L);
+        doThrow(new RuntimeException("回滚失败")).when(leaderboardService).projectRecordStatus(1L, 0);
         RAtomicLong legacyCounter = mock(RAtomicLong.class);
         when(legacyCounter.incrementAndGet()).thenReturn(4L); // 旧口径 count > 3 才进自建 DLQ
         when(redissonClient.getAtomicLong(anyString())).thenReturn(legacyCounter);
@@ -178,7 +192,7 @@ class LeaderboardEventConsumerTest {
     @Test
     void handleMessage_deleteDedupKeyRedisError_stillRethrows() throws Exception {
         when(bucket.trySet(anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
-        doThrow(new RuntimeException("入榜失败")).when(leaderboardService).applyVerified(1L);
+        doThrow(new RuntimeException("入榜失败")).when(leaderboardService).projectRecordStatus(1L, 0);
         doThrow(new RuntimeException("Redis 不可用")).when(bucket).delete();
 
         assertThrows(RuntimeException.class,

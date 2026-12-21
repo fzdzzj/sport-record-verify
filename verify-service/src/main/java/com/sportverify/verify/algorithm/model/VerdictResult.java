@@ -4,7 +4,9 @@ import com.sportverify.api.verify.Verdict;
 import lombok.Builder;
 import lombok.Data;
 
+import java.math.BigDecimal;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 判定结果（规范「判定聚合」）。
@@ -24,6 +26,15 @@ public class VerdictResult {
 
     /** 综合得分（0-100） */
     private int score;
+    /** 初判核定里程（公里），历史判定可能缺失。 */
+    private BigDecimal verifiedDistanceKm;
+    private Integer verifiedDurationSeconds;
+    private BigDecimal validCoverageRatio;
+    private String ruleVersion;
+    private String engineVersion;
+    private String ruleSnapshot;
+    private String roadDatasetVersion;
+    private Map<String, String> ruleOutcomes;
 
     /** 命中规则证据列表（含 PREPROCESS_SUSPICIOUS 软证据） */
     private List<RuleHit> hits;

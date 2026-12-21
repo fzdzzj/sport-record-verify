@@ -40,7 +40,7 @@ rocketmq:
   name-server: 127.0.0.1:9876
   notification:
     consumer:
-      group: notification-consumer-group
+      group: notification-record-status-group
     # 点赞通知独立消费组，组间隔离独立位点（TASK-188）
     like-consumer:
       group: notification-like-consumer-group

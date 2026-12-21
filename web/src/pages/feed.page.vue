@@ -166,7 +166,7 @@ function statusLabel(code: number): string {
     4: '申诉中',
     5: '复审通过',
     6: '维持拒绝',
-    7: '人工审核',
+    7: '系统重试中',
   }
   return m[code] || `UNKNOWN(${code})`
 }

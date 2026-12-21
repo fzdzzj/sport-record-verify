@@ -129,6 +129,45 @@ class LeaderboardServiceTest {
                 ContributionStatus.ACTIVE.getCode());
     }
 
+    @Test
+    void projectRecordStatus_appliesCurrentEligibilityEvenForAnOlderEvent() {
+        SportRecordSnapshot current = record(RecordStatus.RE_PASSED, "42.50");
+        current.setVersion(4);
+        when(sportRecordMapper.selectById(1L)).thenReturn(current);
+        when(contributionMapper.insertIgnore(eq(1L), eq(100L), any(), anyInt())).thenReturn(1);
+
+        service.projectRecordStatus(1L, 1);
+
+        verify(zSetOps).incrementScore(LeaderboardService.OVERALL_ZSET_KEY, "100", 42.5d);
+        verify(contributionMapper, never()).updateStatus(anyLong(), anyInt(), anyInt());
+    }
+
+    @Test
+    void legacyRejectionAfterAppealDoesNotReverseOrResetSettlement() {
+        SportRecordSnapshot current = record(RecordStatus.RE_PASSED, "2.50");
+        current.setVersion(4);
+        when(sportRecordMapper.selectById(1L)).thenReturn(current);
+
+        service.projectRecordStatus(1L, 0);
+
+        verify(contributionMapper, never()).reverseIfIneligible(anyLong(), anyInt(), anyInt(), anyInt(), anyInt());
+        verify(zSetOps, never()).incrementScore(anyString(), anyString(), anyDouble());
+    }
+
+    @Test
+    void repairMissingContributionsBuildsAnchorWithoutAnMqDelivery() {
+        when(sportRecordMapper.selectMissingEligibleIds(eq(0L), anyInt(), anyInt(), anyInt(), anyInt()))
+                .thenReturn(List.of(1L));
+        when(sportRecordMapper.selectById(1L)).thenReturn(record(RecordStatus.PASSED, "3.00"));
+        when(contributionMapper.insertIgnore(eq(1L), eq(100L), any(), anyInt())).thenReturn(1);
+
+        service.repairMissingContributions();
+
+        verify(contributionMapper).insertIgnore(1L, 100L, new BigDecimal("3.00"),
+                ContributionStatus.ACTIVE.getCode());
+        verify(zSetOps).incrementScore(LeaderboardService.OVERALL_ZSET_KEY, "100", 3.0d);
+    }
+
     /** 规范差异「未通过不入榜」：RE_PASSED 可入榜；REJECTED/VERIFYING/SUBMITTED/RE_CONFIRMED 一律跳过 */
     @Test
     void applyVerified_rePassed_allowed_othersSkipped() {
@@ -409,6 +448,33 @@ class LeaderboardServiceTest {
         verify(redis, org.mockito.Mockito.times(1)).executePipelined(any(RedisCallback.class));
     }
 
+    @Test
+    void topFriend_sharedRedisModeDoesNotReuseProcessLocalFriendCache() {
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "localCacheEnabled", false);
+        when(userApi.listFriendIds(201L)).thenReturn(Result.success(List.of(100L, 201L)));
+        when(redis.executePipelined(any(RedisCallback.class)))
+                .thenReturn(Arrays.asList((Object) 42.5, (Object) 88.0));
+
+        service.topFriends(201L, 10);
+        service.topFriends(201L, 10);
+
+        verify(userApi, times(2)).listFriendIds(201L);
+        verify(redis, times(2)).executePipelined(any(RedisCallback.class));
+    }
+
+    @Test
+    void scheduledTasksAreSkippedWhenSchedulerDisabled() {
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "schedulerEnabled", false);
+
+        service.reconcileRecordSources();
+        service.repairMissingContributions();
+        service.settleAndReconcile();
+
+        verifyNoInteractions(sportRecordMapper, contributionMapper, dailySummaryMapper);
+        verifyNoInteractions(redissonClient);
+        verifyNoInteractions(redis);
+    }
+
     /** 非法入参：未知 type / friend 缺 userId → 400（IllegalArgumentException） */
     @Test
     void top_invalidParams_rejected() {
@@ -443,6 +509,27 @@ class LeaderboardServiceTest {
         // 标记 settled_at
         verify(contributionMapper).markSettled(eq(ContributionStatus.ACTIVE.getCode()),
                 any(LocalDateTime.class));
+    }
+
+    @Test
+    void settlementDuringBackfillKeepsActiveContributionInRedisAndDailyReport() {
+        LeaderboardSourceSync sourceSync = mock(LeaderboardSourceSync.class);
+        when(sourceSync.enabled()).thenReturn(true);
+        service.setSourceSync(sourceSync);
+        int active = ContributionStatus.ACTIVE.getCode();
+        int rolledBack = ContributionStatus.ROLLED_BACK.getCode();
+        UserMileage imported = new UserMileage();
+        imported.setUserId(100L);
+        imported.setTotalDistance(new BigDecimal("42.50"));
+        when(contributionMapper.selectActiveSummaries(active)).thenReturn(List.of(imported));
+
+        service.settleAndReconcile();
+
+        verify(contributionMapper).rollBackIneligibleSnapshots(active, rolledBack,
+                RecordStatus.PASSED.getCode(), RecordStatus.RE_PASSED.getCode());
+        verify(contributionMapper, never()).selectOrphanContributions(anyInt());
+        verify(zSetOps).add(LeaderboardService.OVERALL_ZSET_KEY, tuples("100", 42.5));
+        verify(dailySummaryMapper).upsertFromActiveContributions(active);
     }
 
     /** 规范差异「多实例仅一个执行」：锁未获取 → 本轮跳过，不碰 DB/ZSet */

@@ -12,19 +12,25 @@ USE record_db;
 -- 运动记录表（状态机见审批版 §5.1，乐观锁 version 防并发状态迁移）
 CREATE TABLE IF NOT EXISTS `sport_record` (
     `id`         BIGINT       NOT NULL AUTO_INCREMENT COMMENT '记录ID',
-    `request_id` VARCHAR(64)  NOT NULL COMMENT '客户端幂等键（唯一）',
+    `request_id` VARCHAR(64)  NOT NULL COMMENT '用户范围内唯一的幂等键',
+    `request_fingerprint` CHAR(64) DEFAULT NULL COMMENT '申报内容指纹',
     `user_id`    BIGINT       NOT NULL COMMENT '所属用户',
     `sport_type` TINYINT      NOT NULL COMMENT '运动类型：1 RUNNING，2 CYCLING ...',
     `start_time` DATETIME     DEFAULT NULL COMMENT '开始时间',
     `end_time`   DATETIME     DEFAULT NULL COMMENT '结束时间',
     `distance`   DECIMAL(8, 2) DEFAULT NULL COMMENT '距离（公里）',
+    `verified_distance_km` DECIMAL(8, 2) DEFAULT NULL COMMENT '有效轨迹核定距离（公里）',
+    `verified_duration_seconds` INT DEFAULT NULL COMMENT '有效轨迹核定时长（秒）',
+    `valid_coverage_ratio` DECIMAL(5, 4) DEFAULT NULL COMMENT '有效采样时间覆盖率',
+    `initial_verdict_visible_at` DATETIME(3) DEFAULT NULL COMMENT '初判结果生效时间',
+    `appeal_reason` VARCHAR(500) DEFAULT NULL COMMENT '记录服务受理的首次申诉理由',
     `duration`   INT          DEFAULT NULL COMMENT '时长（秒）',
     `status`     TINYINT      NOT NULL COMMENT '审核状态（状态机见 §5.1）',
     `visibility` TINYINT      NOT NULL DEFAULT 0 COMMENT '可见性：0 公开（默认）/1 好友可见/2 仅自己（TASK-221）',
     `version`    INT          NOT NULL DEFAULT 0 COMMENT '乐观锁版本号',
     `created_at` DATETIME     DEFAULT NULL COMMENT '创建时间',
     PRIMARY KEY (`id`),
-    UNIQUE KEY `uk_request_id` (`request_id`),
+    UNIQUE KEY `uk_user_request_id` (`user_id`, `request_id`),
     KEY `idx_user_time` (`user_id`, `created_at`),
     KEY `idx_status_created` (`status`, `created_at`),
     -- E23 R5：COALESCE 函数索引——使 myStats/queryPeriodRecords 的
@@ -34,6 +40,24 @@ CREATE TABLE IF NOT EXISTS `sport_record` (
     KEY `idx_user_coalesce_time` (`user_id`, (COALESCE(`start_time`, `created_at`)))
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动记录表';
+
+CREATE TABLE IF NOT EXISTS `record_event_outbox` (
+    `event_id`         CHAR(36)    NOT NULL,
+    `record_id`        BIGINT      NOT NULL,
+    `user_id`          BIGINT      NOT NULL,
+    `event_type`       VARCHAR(32) NOT NULL,
+    `record_version`   INT         NOT NULL,
+    `record_status`    TINYINT     DEFAULT NULL,
+    `trace_id`         VARCHAR(128) DEFAULT NULL,
+    `delivery_status`  VARCHAR(12) NOT NULL DEFAULT 'PENDING',
+    `attempts`         INT         NOT NULL DEFAULT 0,
+    `created_at`       DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    `next_attempt_at`  DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    `sent_at`          DATETIME(3) DEFAULT NULL,
+    PRIMARY KEY (`event_id`),
+    UNIQUE KEY `uk_record_event_version` (`record_id`, `event_type`, `record_version`),
+    KEY `idx_record_outbox_due` (`delivery_status`, `next_attempt_at`, `event_id`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT ='Record transactional outbox';
 
 -- 轨迹点表（ShardingSphere 分片键：user_id % 16）
 -- 骨架阶段先以逻辑表建出；物理分片表 track_point_0..15 随校验引擎变更启用分片配置时创建

@@ -17,8 +17,6 @@ import org.apache.rocketmq.client.exception.MQClientException;
 import org.apache.rocketmq.common.consumer.ConsumeFromWhere;
 import org.apache.rocketmq.common.message.MessageExt;
 import org.apache.rocketmq.spring.autoconfigure.RocketMQProperties;
-import org.redisson.api.RBucket;
-import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -36,10 +34,9 @@ import java.util.concurrent.TimeUnit;
  * 锁定为 rocketmq-client 5.1.4，故绕开该容器初始化路径；生产端仍使用 rocketmq-spring 的
  * RocketMQTemplate（不涉及该不兼容点）。</p>
  *
- * <p>处理链路：eventId SETNX 去重 → verify 拉轨迹判定 → 回调 record 迁移状态。</p>
+ * <p>每次投递都交由 verify 处理。数据库终判约束保护结果及事件，重投还可补偿 record 状态。</p>
  * <ul>
- *   <li>幂等：Redis SETNX（eventId，24h TTL）；业务内再以 verification_result 主键兜底；</li>
- *   <li>失败重试：返回 RECONSUME_LATER 交由 MQ 按退避重投（并删除去重键放行）；重试上限由客户端
+ *   <li>失败重试：返回 RECONSUME_LATER 交由 MQ 按退避重投；重试上限由客户端
  *       原生 {@code maxReconsumeTimes=3} 承载，超次消息由 broker 转入
  *       {@code %DLQ%verify-consumer-group} 供人工排查——不自建重试计数、不自建死信 topic。</li>
  * </ul>
@@ -51,11 +48,7 @@ public class VerifyEventConsumer {
 
     /** 消费失败最大重投次数：超次由 broker 转入 {@code %DLQ%verify-consumer-group}（MQ 原生重试） */
     private static final int MAX_RECONSUME_TIMES = 3;
-    /** 去重键 TTL（小时） */
-    private static final long DEDUP_TTL_HOURS = 24;
-
     private final VerifyService verifyService;
-    private final RedissonClient redissonClient;
     private final ObjectMapper objectMapper;
     /** rocketmq-spring 绑定的连接配置（与生产端同源，避免手写占位符解析差异） */
     private final RocketMQProperties rocketMQProperties;
@@ -176,8 +169,8 @@ public class VerifyEventConsumer {
         }
     }
 
-    /** 单条消息处理：还原 traceId → 解析 → 去重 → 校验；失败时删去重键并抛出，交 MQ 原生重试 */
-    private void handleMessage(MessageExt message) throws Exception {
+    /** 还原 traceId 后触发校验。校验失败时抛出，交 MQ 原生重试。 */
+    private void handleMessage(MessageExt message) {
         String traceId = TraceIds.resolveOrCreate(message.getUserProperty(TraceIds.HEADER));
         TraceIds.put(traceId);
         try {
@@ -190,41 +183,11 @@ public class VerifyEventConsumer {
                 log.error("事件体解析失败，丢弃：{}", body, e);
                 return;
             }
-            try {
-                // 1) 事件幂等：eventId SETNX，重复投递直接跳过（规范「事件幂等消费」）
-                RBucket<String> bucket = redissonClient.getBucket(dedupKey(event.getEventId()));
-                boolean first = bucket.trySet("1", DEDUP_TTL_HOURS, TimeUnit.HOURS);
-                if (!first) {
-                    log.info("重复事件已消费过，跳过：eventId={}", event.getEventId());
-                    return;
-                }
-                // 2) 触发校验（内部再以 verification_result 主键幂等兜底）
-                log.info("消费 SUBMITTED 事件：eventId={}, recordId={}, traceId={}",
-                        event.getEventId(), event.getRecordId(), traceId);
-                verifyService.verify(event.getRecordId());
-            } catch (Exception e) {
-                // 3) 失败处理：删除去重键放行重投，抛出交由监听器返回 RECONSUME_LATER；
-                // 重投与超次入死信（%DLQ%verify-consumer-group）由 MQ 原生重试承担（规范「失败进死信」）
-                deleteDedupKey(event.getEventId());
-                throw new RuntimeException("校验事件消费失败，等待重试：recordId=" + event.getRecordId(), e);
-            }
+            log.info("消费 SUBMITTED 事件：eventId={}, recordId={}, traceId={}",
+                    event.getEventId(), event.getRecordId(), traceId);
+            verifyService.verify(event.getRecordId());
         } finally {
             TraceIds.clear();
-        }
-    }
-
-
-    /** 去重键：verify:event:{eventId} */
-    private String dedupKey(String eventId) {
-        return "verify:event:" + eventId;
-    }
-
-    /** 删除去重键（失败后允许同 eventId 重投重试；Redis 异常不阻断主流程） */
-    private void deleteDedupKey(String eventId) {
-        try {
-            redissonClient.getBucket(dedupKey(eventId)).delete();
-        } catch (Exception ex) {
-            log.warn("删除去重键失败（不影响重试，由 recordId 幂等兜底）：eventId={}", eventId);
         }
     }
 }

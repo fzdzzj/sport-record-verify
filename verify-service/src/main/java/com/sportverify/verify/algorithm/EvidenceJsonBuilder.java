@@ -35,6 +35,14 @@ public final class EvidenceJsonBuilder {
         evidence.put("verdict", result.getVerdict().name());
         evidence.put("score", result.getScore());
         evidence.put("hits", result.getHits());
+        evidence.put("engineVersion", result.getEngineVersion());
+        evidence.put("ruleVersion", result.getRuleVersion());
+        evidence.put("ruleSnapshot", result.getRuleSnapshot() == null ? null : objectMapper.readTree(result.getRuleSnapshot()));
+        evidence.put("roadDatasetVersion", result.getRoadDatasetVersion());
+        evidence.put("ruleOutcomes", result.getRuleOutcomes());
+        evidence.put("verifiedDistanceKm", result.getVerifiedDistanceKm());
+        evidence.put("verifiedDurationSeconds", result.getVerifiedDurationSeconds());
+        evidence.put("validCoverageRatio", result.getValidCoverageRatio());
 
         Map<String, Object> preprocess = new LinkedHashMap<>();
         preprocess.put("pointsTotal", pre.getPointsTotal());

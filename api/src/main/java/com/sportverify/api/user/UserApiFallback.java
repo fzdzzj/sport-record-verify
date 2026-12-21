@@ -92,17 +92,29 @@ public class UserApiFallback implements FallbackFactory<UserApi> {
 
             @Override
             public Result<ClubDTO> getClubByUserId(Long userId) {
-                // 读路径软降级为空（视作未入团）：跑团里程入账旁路自然跳过（宁少记不误记），
-                // 团队榜 memberCount 亦按降级 0 处理，均不得阻断调用方主链路。
-                log.warn("user-service 熔断降级：getClubByUserId 返回 null（视作未入团），userId={}, cause={}",
+                // success(null) 只表示服务确认未入团，依赖故障由入账任务重试。
+                log.warn("user-service 熔断降级：getClubByUserId 未能确认跑团，userId={}, cause={}",
                         userId, cause == null ? "unknown" : cause.toString());
-                return Result.success(null);
+                return Result.failure(ResultCode.USER_SERVICE_UNAVAILABLE);
+            }
+
+            @Override
+            public Result<ClubDTO> getClubAt(Long userId, String activityTime) {
+                return Result.failure(ResultCode.USER_SERVICE_UNAVAILABLE);
             }
 
             @Override
             public Result<Map<Long, Integer>> listClubMemberCounts(List<Long> ids) {
                 // 读路径软降级：空映射 → 调用方榜单 memberCount 降级 0（保持占位语义，榜单主体照常返回）
                 log.warn("user-service 熔断降级：listClubMemberCounts 返回空表（memberCount 降级 0），ids={}, cause={}",
+                        ids == null ? 0 : ids.size(), cause == null ? "unknown" : cause.toString());
+                return Result.success(Collections.emptyMap());
+            }
+
+            @Override
+            public Result<Map<Long, String>> listClubNames(List<Long> ids) {
+                // 读路径软降级：空映射 → 调用方团名缺失以「跑团{id}」占位，不阻断榜单读取
+                log.warn("user-service 熔断降级：listClubNames 返回空表（团名降级占位），ids={}, cause={}",
                         ids == null ? 0 : ids.size(), cause == null ? "unknown" : cause.toString());
                 return Result.success(Collections.emptyMap());
             }

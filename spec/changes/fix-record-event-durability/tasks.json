@@ -1,0 +1,7 @@
+[
+  {"number":1,"category":"数据","task":"安装记录本地消息表","steps":[{"step":"对齐首次建表、存量迁移和路由","completed":true}],"passes":true},
+  {"number":2,"category":"生产者","task":"在记录事务内保存消息","steps":[{"step":"覆盖首次提交和终态回调","completed":true}],"passes":true},
+  {"number":3,"category":"投递","task":"可恢复调度中继","steps":[{"step":"领取、重试、标记成功和耗尽","completed":true}],"passes":true},
+  {"number":4,"category":"消费者","task":"以实际记录状态计算投影","steps":[{"step":"处理榜单乱序和持久通知幂等","completed":true}],"passes":true},
+  {"number":5,"category":"验证","task":"验证发布与失败回归","steps":[{"step":"执行后端单测、前端回归和隔离中间件测试","completed":true},{"step":"重新打包六个应用并验证鉴权、申诉、回撤、同 ID 重放及 101 条积压恢复","completed":true}],"passes":true}
+]

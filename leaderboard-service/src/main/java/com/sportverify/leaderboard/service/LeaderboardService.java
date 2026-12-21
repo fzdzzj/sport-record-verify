@@ -2,7 +2,6 @@ package com.sportverify.leaderboard.service;
 
 import com.sportverify.api.record.RecordStatus;
 import com.sportverify.api.record.dto.LeaderboardDTO;
-import com.sportverify.api.mapmatch.dto.SegmentEffortDTO;
 import com.sportverify.api.mapmatch.dto.SegmentLeaderboardDTO;
 import com.sportverify.api.user.UserApi;
 import com.sportverify.api.user.dto.ClubLeaderboardDTO;
@@ -24,6 +23,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cache.CacheManager;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.data.redis.core.RedisCallback;
@@ -79,10 +80,8 @@ public class LeaderboardService {
 
     /** 总榜 ZSet 键（member=userId，score=累计 pass 里程，审批版 §4.5） */
     public static final String OVERALL_ZSET_KEY = "leaderboard:overall";
-    /** 赛段耗时榜 ZSet 键前缀（TASK-272，member=userId，score=个人最好 elapsed_seconds，升序 KOM） */
+    /** 历史赛段耗时榜 ZSet 键前缀（member=userId，score=客户端上报的耗时，升序）。 */
     public static final String SEGMENT_ZSET_KEY_PREFIX = "leaderboard:segment:";
-    /** 赛段成绩附属 Hash 键后缀（TASK-272，field=userId，value=recordId，榜单条目回指完赛记录） */
-    public static final String SEGMENT_RECORD_HASH_SUFFIX = ":record";
     /** 跑团总榜 ZSet 键（TASK-275，member=clubId，score=累计里程米，降序取前 N） */
     public static final String CLUB_OVERALL_ZSET_KEY = "leaderboard:club:overall";
     /** 跑团周榜 ZSet 键前缀（TASK-275，{weekStart}=周一 ISO 日期，score=当周累计里程米） */
@@ -117,6 +116,7 @@ public class LeaderboardService {
     private static final long SETTLE_FIXED_DELAY_MS = 10 * 60_000;
     /** 结算首跑延迟：1min（启动后先给事件消费留写入窗口） */
     private static final long SETTLE_INITIAL_DELAY_MS = 60_000;
+    private static final int MISSING_CONTRIBUTION_BATCH = 50;
     /** B18：总榜 ZSet 最大保留成员数（结算末尾容量截断保护，保留前 10,000 名） */
     private static final long OVERALL_ZSET_MAX = 10_000;
     /** B18：scan 游标分批遍历批次大小（避免整榜 range(0,-1) 倾倒进 JVM 堆） */
@@ -156,6 +156,33 @@ public class LeaderboardService {
      * 「曾入账」是历史事实，孤儿记录仅经汇总 JOIN 存活过滤剔出榜单。
      */
     private final ClubDistanceContributionMapper clubDistanceContributionMapper;
+    private long missingContributionCursor;
+    private long remoteSourceCursor;
+    private long localSourceCursor;
+    private LeaderboardSourceSync sourceSync;
+    private SegmentEffortService segmentEffortService;
+    /**
+     * MQ 消费与定时任务是可独立接管的写者能力。回退预热副本可先关闭两者，
+     * 只提供独立库读面；接管时按“先 MQ 消费、再定时任务”的顺序开启。
+     */
+    @Value("${leaderboard.scheduler.enabled:true}")
+    private boolean schedulerEnabled = true;
+    /**
+     * 多实例共享同一 Redis 时，本机 Caffeine 缓存无法感知其他实例的失效事件；
+     * 正式回退路径必须设置 leaderboard.cache.l1-enabled=false，读走共享 Redis L2。
+     */
+    @Value("${leaderboard.cache.l1-enabled:true}")
+    private boolean localCacheEnabled = true;
+
+    @Autowired
+    public void setSourceSync(LeaderboardSourceSync sourceSync) {
+        this.sourceSync = sourceSync;
+    }
+
+    @Autowired
+    public void setSegmentEffortService(SegmentEffortService segmentEffortService) {
+        this.segmentEffortService = segmentEffortService;
+    }
 
     // ==================== 事件驱动入榜（VERIFIED） ====================
 
@@ -199,28 +226,94 @@ public class LeaderboardService {
             throw new IllegalStateException("获取回滚互斥锁超时，等待 MQ 重投：recordId=" + recordId);
         }
         try {
-            boolean credit;
-            int inserted = contributionMapper.insertIgnore(recordId, record.getUserId(),
-                    distance, ContributionStatus.ACTIVE.getCode());
-            if (inserted == 1) {
-                credit = true; // 新锚点：首次入榜
-            } else {
-                // 已有锚点：驳回（ROLLED_BACK）后再改判通过 → 重激活补加分；仍 ACTIVE → 重复事件幂等跳过
-                // E24 R6：用 reactivate（SET status + settled_at = NULL）而非 updateStatus——重激活行清旧结算戳，
-                // 下轮 markSettled 重盖当期，改判里程归位当周/当月窗口（updateStatus 保留戳只用于回滚方向）
-                credit = contributionMapper.reactivate(recordId,
-                        ContributionStatus.ROLLED_BACK.getCode(),
-                        ContributionStatus.ACTIVE.getCode()) == 1;
+            credit(recordId, record.getUserId(), distance);
+        } finally {
+            unlock(lock, locked);
+        }
+    }
+
+    /** 状态事件只是唤醒投影。持有同一把记录锁后读取权威状态，旧事件也只应用当前资格。 */
+    public void projectRecordStatus(long recordId, int eventVersion) {
+        RLock lock = rollbackLock(recordId);
+        boolean locked = tryLock(lock);
+        if (!locked) {
+            throw new IllegalStateException("获取记录投影锁超时，recordId=" + recordId);
+        }
+        try {
+            if (sourceSync != null && sourceSync.enabled()) {
+                sourceSync.refresh(recordId, eventVersion);
             }
-            if (credit) {
-                zincrby(record.getUserId(), distance.doubleValue());
-                evictOverallCache();
-                log.info("入榜成功：recordId={}, userId={}, +{}km", recordId, record.getUserId(), distance);
+            SportRecordSnapshot record = sportRecordMapper.selectById(recordId);
+            if (record != null && record.getVersion() < eventVersion) {
+                throw new IllegalStateException("记录读模型落后于状态事件，recordId=" + recordId);
+            }
+            if (segmentEffortService != null && segmentEffortService.enabled()) {
+                segmentEffortService.enqueue(recordId, record == null ? eventVersion : record.getVersion());
+            }
+            if (record != null && isPassed(record.getStatus()) && record.getDistance() != null
+                    && record.getDistance().signum() > 0) {
+                credit(recordId, record.getUserId(), record.getDistance());
             } else {
-                log.info("记录已入榜（重复事件），幂等跳过：recordId={}", recordId);
+                reverseContribution(recordId, true);
             }
         } finally {
             unlock(lock, locked);
+        }
+    }
+
+    @Scheduled(fixedDelayString = "${leaderboard.projection.scan-interval-ms:30000}", initialDelay = 10000)
+    void reconcileRecordSources() {
+        if (!schedulerEnabled || sourceSync == null || !sourceSync.enabled()) {
+            return;
+        }
+        List<Long> remote = sourceSync.remoteIds(remoteSourceCursor, MISSING_CONTRIBUTION_BATCH);
+        List<Long> local = sourceSync.localIds(localSourceCursor, MISSING_CONTRIBUTION_BATCH);
+        remoteSourceCursor = scanCursor(remote);
+        localSourceCursor = scanCursor(local);
+        Set<Long> pending = new LinkedHashSet<>(remote);
+        pending.addAll(local);
+        for (Long id : pending) {
+            try {
+                projectRecordStatus(id, 0);
+            } catch (RuntimeException e) {
+                log.warn("记录读模型同步暂未成功，recordId={}", id, e);
+            }
+        }
+    }
+
+    private long scanCursor(List<Long> ids) {
+        return ids.size() == MISSING_CONTRIBUTION_BATCH ? ids.getLast() : 0L;
+    }
+
+    /** 补建缺失的贡献锚点，包括投影依赖不可用期间耗尽重投的消息。 */
+    @Scheduled(fixedDelayString = "${leaderboard.missing-contribution.interval-ms:60000}", initialDelay = 60000)
+    void repairMissingContributions() {
+        if (!schedulerEnabled) {
+            return;
+        }
+        List<Long> missing = sportRecordMapper.selectMissingEligibleIds(missingContributionCursor,
+                RecordStatus.PASSED.getCode(), RecordStatus.RE_PASSED.getCode(),
+                ContributionStatus.ACTIVE.getCode(), MISSING_CONTRIBUTION_BATCH);
+        missingContributionCursor = missing.size() == MISSING_CONTRIBUTION_BATCH
+                ? missing.get(missing.size() - 1) : 0;
+        for (Long recordId : missing) {
+            try {
+                projectRecordStatus(recordId, 0);
+            } catch (RuntimeException e) {
+                log.warn("缺失贡献暂未修复，recordId={}", recordId, e);
+            }
+        }
+    }
+
+    private void credit(Long recordId, Long userId, BigDecimal distance) {
+        int inserted = contributionMapper.insertIgnore(recordId, userId, distance, ContributionStatus.ACTIVE.getCode());
+        // 重激活清理旧结算戳，使下一轮能把里程归入当期。
+        boolean credited = inserted == 1 || contributionMapper.reactivate(recordId,
+                ContributionStatus.ROLLED_BACK.getCode(), ContributionStatus.ACTIVE.getCode()) == 1;
+        if (credited) {
+            zincrby(userId, distance.doubleValue());
+            evictOverallCache();
+            log.info("入榜成功：recordId={}, userId={}, +{}km", recordId, userId, distance);
         }
     }
 
@@ -246,26 +339,28 @@ public class LeaderboardService {
             throw new IllegalStateException("获取回滚互斥锁超时，等待 MQ 重投：recordId=" + recordId);
         }
         try {
-            LeaderboardContribution anchor = contributionMapper.selectById(recordId);
-            if (anchor == null) {
-                // 规范差异「无贡献不回滚」：记录从未入榜（如首次判定即 REJECTED），不产生负里程
-                log.info("无贡献行，回滚跳过：recordId={}", recordId);
-                return;
-            }
-            // 乐观迁移：只有 ACTIVE → ROLLED_BACK 才真正扣分；已 ROLLED_BACK 影响行数 0 = 幂等
-            int rows = contributionMapper.updateStatus(recordId,
-                    ContributionStatus.ACTIVE.getCode(),
-                    ContributionStatus.ROLLED_BACK.getCode());
-            if (rows == 0) {
-                log.info("贡献已回滚（重复事件），幂等跳过：recordId={}", recordId);
-                return;
-            }
+            reverseContribution(recordId, false);
+        } finally {
+            unlock(lock, locked);
+        }
+    }
+
+    private void reverseContribution(Long recordId, boolean checkEligibility) {
+        LeaderboardContribution anchor = contributionMapper.selectById(recordId);
+        if (anchor == null) {
+            return;
+        }
+        int active = ContributionStatus.ACTIVE.getCode();
+        int rolledBack = ContributionStatus.ROLLED_BACK.getCode();
+        int rows = checkEligibility
+                ? contributionMapper.reverseIfIneligible(recordId, active, rolledBack,
+                        RecordStatus.PASSED.getCode(), RecordStatus.RE_PASSED.getCode())
+                : contributionMapper.updateStatus(recordId, active, rolledBack);
+        if (rows == 1) {
             zincrby(anchor.getUserId(), -anchor.getDistance().doubleValue());
             evictOverallCache();
             log.info("回滚成功：recordId={}, userId={}, -{}km",
                     recordId, anchor.getUserId(), anchor.getDistance());
-        } finally {
-            unlock(lock, locked);
         }
     }
 
@@ -319,6 +414,9 @@ public class LeaderboardService {
      * UserApiFallback 对 listFriendIds 返回空列表，或异常被本方法 catch 后同样空榜。</p>
      */
     public List<LeaderboardDTO> topFriends(Long userId, int size) {
+        if (!localCacheEnabled) {
+            return loadTopFriendsWithoutCache(userId, size);
+        }
         // B23 防穿透：入口优先命中本地缓存（userId:size 维度），未命中才穿透拉取并回填
         String cacheKey = userId + ":" + size;
         List<LeaderboardDTO> cached = friendLeaderboardCache.getIfPresent(cacheKey);
@@ -470,8 +568,12 @@ public class LeaderboardService {
      * （汇总 SELECT 与 ZADD 之间无全局锁）——这正是「最终一致」的定义；
      * Redis 键整体丢失也由本任务从 contribution 重建（自愈）。</p>
      */
-    @Scheduled(fixedDelay = SETTLE_FIXED_DELAY_MS, initialDelay = SETTLE_INITIAL_DELAY_MS)
+    @Scheduled(fixedDelayString = "${leaderboard.settle.interval-ms:" + SETTLE_FIXED_DELAY_MS + "}",
+            initialDelayString = "${leaderboard.settle.initial-delay-ms:" + SETTLE_INITIAL_DELAY_MS + "}")
     void settleAndReconcile() {
+        if (!schedulerEnabled) {
+            return;
+        }
         TraceIds.put(TraceIds.newId());
         try {
             RLock lock = redissonClient.getLock(SCHEDULER_LOCK_KEY);
@@ -481,20 +583,7 @@ public class LeaderboardService {
                 return;
             }
             try {
-                // B16 孤儿对账补偿：识别并回滚已删除记录的 ACTIVE 孤儿贡献（自愈 Feign 抖动遗留脏里程）
-                int orphanRolledBack = 0;
-                List<UserMileage> orphans =
-                        contributionMapper.selectOrphanContributions(ContributionStatus.ACTIVE.getCode());
-                for (UserMileage orphan : orphans) {
-                    int rows = contributionMapper.updateStatus(orphan.getRecordId(),
-                            ContributionStatus.ACTIVE.getCode(),
-                            ContributionStatus.ROLLED_BACK.getCode());
-                    if (rows > 0) {
-                        orphanRolledBack++;
-                        log.info("定时结算发现已删除记录的孤儿贡献，自动对账回滚：recordId={}, userId={}",
-                                orphan.getRecordId(), orphan.getUserId());
-                    }
-                }
+                int orphanRolledBack = reconcileIneligibleContributions();
 
                 List<UserMileage> summaries =
                         contributionMapper.selectActiveSummaries(ContributionStatus.ACTIVE.getCode());
@@ -562,6 +651,24 @@ public class LeaderboardService {
         } finally {
             TraceIds.clear();
         }
+    }
+
+    private int reconcileIneligibleContributions() {
+        int active = ContributionStatus.ACTIVE.getCode();
+        int rolledBack = ContributionStatus.ROLLED_BACK.getCode();
+        if (sourceSync != null && sourceSync.enabled()) {
+            return contributionMapper.rollBackIneligibleSnapshots(active, rolledBack,
+                    RecordStatus.PASSED.getCode(), RecordStatus.RE_PASSED.getCode());
+        }
+        int count = 0;
+        for (UserMileage orphan : contributionMapper.selectOrphanContributions(active)) {
+            if (contributionMapper.updateStatus(orphan.getRecordId(), active, rolledBack) > 0) {
+                count++;
+                log.info("定时结算发现已删除记录的孤儿贡献，自动对账回滚：recordId={}, userId={}",
+                        orphan.getRecordId(), orphan.getUserId());
+            }
+        }
+        return count;
     }
 
     /**
@@ -710,6 +817,8 @@ public class LeaderboardService {
                     pruned += stale.size();
                 }
             }
+            // d) 团名 Hash 恢复：以总榜权威团集合为准，缺失团名从 user-service 批量拉取并写回（best-effort）
+            reconcileClubNames(clubTarget.keySet());
             return pruned;
         } catch (Exception e) {
             // 跑团对账 best-effort：异常不拖垮个人榜结算/报表快照，残留由下一轮收敛
@@ -829,118 +938,62 @@ public class LeaderboardService {
 
     // ==================== 赛段 KOM 榜（TASK-272） ====================
 
-    /**
-     * 赛段成绩上报（TASK-272 路段挑战与赛段刷榜）：Redis ZSet {@code leaderboard:segment:{segmentId}}
-     * （member=userId，score=个人最好 elapsed_seconds，<b>升序</b>——耗时最短即赛段擂主 KOM 👑）。
-     * <ol>
-     *   <li><b>PR 维护</b>：现成绩不存在或新成绩更优才 ZADD 覆盖（个人最好成绩），同时把 recordId
-     *       写入附属 Hash {@code leaderboard:segment:{segmentId}:record}（榜单条目回指完赛记录）；
-     *       与个人最好成绩持平（重放/重访口径）不重写 ZSet、不重复计数，但判定仍报 PR；</li>
-     *   <li><b>KOM 判定</b>：写后以 ZRANK（升序）取位次，rank=0 即全场第一；未刷新 PR
-     *       （本次成绩劣于自身最好成绩）时恒非 KOM——「当前用时」未进榜首语义。</li>
-     * </ol>
-     * <p>无分布式锁（与 applyVerified 的记录锚点域不同）：赛段榜是纯 Redis 单键写，ZADD 本身
-     * 原子；并发上报的瞬态位次竞态由下一次上报的判定收敛（最终一致，ADR-0009 同哲学）。</p>
-     */
-    public SegmentEffortDTO recordSegmentEffort(Long segmentId, Long userId, Long recordId, Long elapsedSeconds) {
-        if (segmentId == null || userId == null || elapsedSeconds == null || elapsedSeconds <= 0) {
-            throw new IllegalArgumentException("赛段成绩参数非法：segmentId/userId 必填且 elapsedSeconds 必须为正");
-        }
-        String key = SEGMENT_ZSET_KEY_PREFIX + segmentId;
-        String member = String.valueOf(userId);
-        Double current = stringRedisTemplate.opsForZSet().score(key, member);
-        boolean better = current == null || elapsedSeconds < current;
-        if (better) {
-            stringRedisTemplate.opsForZSet().add(key, member, elapsedSeconds.doubleValue());
-            stringRedisTemplate.opsForHash().put(key + SEGMENT_RECORD_HASH_SUFFIX, member,
-                    String.valueOf(recordId == null ? 0L : recordId));
-        }
-        boolean isPr = current == null || elapsedSeconds <= current;
-        Long rank = stringRedisTemplate.opsForZSet().rank(key, member);
-        boolean isKom = isPr && rank != null && rank == 0;
-        log.info("赛段成绩上报：segmentId={}, userId={}, recordId={}, elapsed={}s, pr={}, kom={}",
-                segmentId, userId, recordId, elapsedSeconds, isPr, isKom);
-        SegmentEffortDTO effort = new SegmentEffortDTO();
-        effort.setSegmentId(segmentId);
-        effort.setUserId(userId);
-        effort.setRecordId(recordId);
-        effort.setElapsedSeconds(elapsedSeconds);
-        effort.setIsPr(isPr);
-        effort.setIsKom(isKom);
-        return effort;
+    public List<SegmentLeaderboardDTO> getSegmentLeaderboard(Long segmentId, Integer size) {
+        return getSegmentLeaderboard(segmentId, size, null);
     }
 
-    /**
-     * 赛段 KOM 榜查询（TASK-272）：{@code ZRANGE}（升序，耗时最短在前）取前 N，
-     * 批量补昵称（user-service 不可用时降级「用户{id}」占位，与总榜同路径）；recordId 经
-     * 附属 Hash 回指、配速由快照表记录里程派生（耗时/里程，分'秒"/km），记录缺失时配速为 "-"。
-     * 刻意不加 {@code @Cacheable}：CacheConfig 只注册了 {@code leaderboard:overall} 缓存名
-     * （同 {@link #dailyReport} 的注释口径），且赛段榜读面尚未有热读诉求，保持写路径零代理
-     * 哨兵口径（ADR-0009）。
-     */
-    public List<SegmentLeaderboardDTO> getSegmentLeaderboard(Long segmentId, Integer size) {
+    /** 正式榜按赛段版本独立排名。旧模式仅支持默认查询历史客户端上报。 */
+    public List<SegmentLeaderboardDTO> getSegmentLeaderboard(Long segmentId, Integer size, Long version) {
         if (segmentId == null) {
             throw new IllegalArgumentException("segmentId 不能为空");
         }
+        if (version != null && version <= 0) {
+            throw new IllegalArgumentException("version 必须为正整数");
+        }
         int topN = (size == null || size <= 0) ? DEFAULT_TOP_N : Math.min(size, 1000);
+        if (segmentEffortService != null && segmentEffortService.enabled()) {
+            List<SegmentLeaderboardDTO> efforts = segmentEffortService.best(segmentId, version, topN);
+            if (efforts.isEmpty()) {
+                return List.of();
+            }
+            Map<Long, String> names = resolveNicknames(efforts.stream().map(SegmentLeaderboardDTO::getUserId).toList());
+            for (int i = 0; i < efforts.size(); i++) {
+                SegmentLeaderboardDTO effort = efforts.get(i);
+                effort.setRank(i + 1);
+                effort.setVerified(true);
+                effort.setNickname(names.getOrDefault(effort.getUserId(), "用户" + effort.getUserId()));
+                long pace = Math.round(effort.getElapsedSeconds() * 1000.0 / effort.getSegmentLengthMeters());
+                effort.setPaceFormatted("%d:%02d/km".formatted(pace / 60, pace % 60));
+            }
+            return efforts;
+        }
+        if (version != null) {
+            return List.of();
+        }
         String key = SEGMENT_ZSET_KEY_PREFIX + segmentId;
         Set<TypedTuple<String>> tuples = stringRedisTemplate.opsForZSet().rangeWithScores(key, 0, topN - 1L);
         if (tuples == null || tuples.isEmpty()) {
             return List.of();
         }
-        // rangeWithScores 升序返回（score 小在前）；保序收集以维护 rank=1 即 KOM 的语义
         List<TypedTuple<String>> ordered = new ArrayList<>(tuples);
         List<Long> userIds = ordered.stream().map(t -> Long.valueOf(t.getValue())).toList();
         Map<Long, String> nicknames = resolveNicknames(userIds);
-        Map<Object, Object> recordRows = stringRedisTemplate.opsForHash().entries(key + SEGMENT_RECORD_HASH_SUFFIX);
 
         List<SegmentLeaderboardDTO> result = new ArrayList<>(ordered.size());
         for (int i = 0; i < ordered.size(); i++) {
             TypedTuple<String> t = ordered.get(i);
-            Long uid = Long.valueOf(t.getValue());
-            long elapsed = t.getScore() == null ? 0L : Math.round(t.getScore());
-            Long recordId = parseRecordId(recordRows.get(uid.toString()));
-            SportRecordSnapshot snapshot = recordId > 0 ? sportRecordMapper.selectById(recordId) : null;
-            double distanceKm = snapshot == null || snapshot.getDistance() == null
-                    ? 0d : snapshot.getDistance().doubleValue();
-            result.add(assembleSegmentEntry(i + 1, uid,
-                    nicknames.getOrDefault(uid, "用户" + uid), elapsed, recordId, distanceKm));
+            Long uid = userIds.get(i);
+            SegmentLeaderboardDTO entry = new SegmentLeaderboardDTO();
+            entry.setRank(i + 1);
+            entry.setUserId(uid);
+            entry.setNickname(nicknames.getOrDefault(uid, "用户" + uid));
+            entry.setElapsedSeconds(t.getScore() == null ? 0L : Math.round(t.getScore()));
+            entry.setRecordId(0L);
+            entry.setPaceFormatted("-");
+            entry.setVerified(false);
+            result.add(entry);
         }
         return result;
-    }
-
-    /** 赛段榜单条目组装：rank（入参序即耗时升序）+ 回指记录 + 配速派生 */
-    private static SegmentLeaderboardDTO assembleSegmentEntry(int rank, Long userId, String nickname,
-                                                              long elapsedSeconds, Long recordId, double distanceKm) {
-        SegmentLeaderboardDTO dto = new SegmentLeaderboardDTO();
-        dto.setRank(rank);
-        dto.setUserId(userId);
-        dto.setNickname(nickname);
-        dto.setElapsedSeconds(elapsedSeconds);
-        dto.setRecordId(recordId);
-        dto.setPaceFormatted(distanceKm > 0 ? formatSegmentPace(elapsedSeconds / distanceKm) : "-");
-        return dto;
-    }
-
-    /** 配速格式化（秒每公里 → 分'秒"/km，如 4'05"；与前端配速展示同形） */
-    private static String formatSegmentPace(double secondsPerKm) {
-        int total = (int) Math.round(secondsPerKm);
-        return total / 60 + "'" + String.format("%02d", total % 60) + "\"";
-    }
-
-    /** 附属 Hash 的 recordId 解析（数值/字符串双形态容忍，缺失或非法回退 0=无记录） */
-    private static long parseRecordId(Object raw) {
-        if (raw instanceof Number number) {
-            return number.longValue();
-        }
-        if (raw == null) {
-            return 0L;
-        }
-        try {
-            return Long.parseLong(raw.toString());
-        } catch (NumberFormatException e) {
-            return 0L;
-        }
     }
 
     // ==================== 跑团团队里程榜（TASK-275） ====================
@@ -1012,7 +1065,12 @@ public class LeaderboardService {
         }
         List<TypedTuple<String>> ordered = new ArrayList<>(tuples);
         Map<Object, Object> clubNames = stringRedisTemplate.opsForHash().entries(CLUB_NAMES_HASH_KEY);
+        if (clubNames == null) {
+            clubNames = Map.of();
+        }
         List<Long> clubIds = ordered.stream().map(t -> Long.valueOf(t.getValue())).toList();
+        // 读路径以 user-service 为权威来源批量刷新可见榜单团名（含改名）；不可用时回退 Hash 缓存/占位名
+        Map<Long, String> fetchedNames = refreshClubNames(clubIds, clubNames);
         Map<Long, Integer> memberCounts = resolveClubMemberCounts(clubIds);
 
         List<ClubLeaderboardDTO> result = new ArrayList<>(ordered.size());
@@ -1022,10 +1080,14 @@ public class LeaderboardService {
             double meters = t.getScore() == null ? 0d : t.getScore();
             // 米 → 公里保留 2 位小数（先放大两位再整圆回缩，规避二进制浮点截断误差）
             double km = Math.round(meters / 10.0) / 100.0;
-            Object nameRaw = clubNames.get(String.valueOf(clubId));
+            // 权威返回值优先（改名当次可见）；user-service 不可用时才回退 Redis Hash 缓存
+            String clubName = fetchedNames.get(clubId);
+            if (clubName == null || clubName.isBlank()) {
+                Object nameRaw = clubNames.get(String.valueOf(clubId));
+                clubName = nameRaw == null ? null : nameRaw.toString();
+            }
             Integer count = memberCounts.get(clubId);
-            result.add(assembleClubEntry(i + 1, clubId,
-                    nameRaw == null ? null : nameRaw.toString(), km, count == null ? 0 : count));
+            result.add(assembleClubEntry(i + 1, clubId, clubName, km, count == null ? 0 : count));
         }
         return result;
     }
@@ -1071,6 +1133,66 @@ public class LeaderboardService {
             result.add(dto);
         }
         return result;
+    }
+
+    /**
+     * 定时对账团名恢复（TASK-278 验收补强）：以本轮权威总榜团集合为范围，
+     * 经 user-service 批量刷新团名并写回 {@code leaderboard:club:names}（含改名）。
+     * best-effort：查询/写入失败只 WARN，不影响积分对账，下一轮或读路径再补齐。
+     */
+    private void reconcileClubNames(Set<String> clubIds) {
+        if (clubIds == null || clubIds.isEmpty()) {
+            return;
+        }
+        try {
+            List<Long> ids = new ArrayList<>(clubIds.size());
+            for (String id : clubIds) {
+                ids.add(Long.valueOf(id));
+            }
+            Map<Object, Object> cachedNames = stringRedisTemplate.opsForHash().entries(CLUB_NAMES_HASH_KEY);
+            refreshClubNames(ids, cachedNames);
+        } catch (Exception e) {
+            log.warn("跑团团名对账异常（best-effort，本轮跳过，下一轮收敛）", e);
+        }
+    }
+
+    /**
+     * 团名权威刷新（best-effort，读路径与定时对账共用）：对所有可见跑团一次批量调用
+     * {@link UserApi#listClubNames}，命中后仅将变化的条目写回 {@code leaderboard:club:names}。
+     * 已存在的旧名也会被权威新名覆盖（跑团改名收敛）；user-service 不可用/降级/写入失败时
+     * 返回空表，调用方回退 Redis Hash 缓存或「跑团{id}」占位，绝不阻断榜单读取。
+     */
+    private Map<Long, String> refreshClubNames(List<Long> clubIds, Map<Object, Object> cachedNames) {
+        if (clubIds == null || clubIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<Object, Object> cached = cachedNames == null ? Map.of() : cachedNames;
+        try {
+            Result<Map<Long, String>> res = userApi.listClubNames(clubIds);
+            Map<Long, String> data = res == null ? null : res.getData();
+            if (data == null || data.isEmpty()) {
+                return Map.of();
+            }
+            Map<Long, String> resolved = new HashMap<>();
+            Map<String, String> toCache = new HashMap<>();
+            for (Map.Entry<Long, String> entry : data.entrySet()) {
+                if (entry.getKey() == null || entry.getValue() == null || entry.getValue().isBlank()) {
+                    continue;
+                }
+                resolved.put(entry.getKey(), entry.getValue());
+                Object current = cached.get(String.valueOf(entry.getKey()));
+                if (current == null || !entry.getValue().equals(current.toString())) {
+                    toCache.put(String.valueOf(entry.getKey()), entry.getValue());
+                }
+            }
+            if (!toCache.isEmpty()) {
+                stringRedisTemplate.opsForHash().putAll(CLUB_NAMES_HASH_KEY, toCache);
+            }
+            return resolved;
+        } catch (Exception e) {
+            log.warn("跑团团名批查失败，回退缓存或占位名：clubIds={}", clubIds, e);
+            return Map.of();
+        }
     }
 
     /**

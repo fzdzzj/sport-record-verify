@@ -2,7 +2,6 @@ package com.sportverify.verify.service;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
-import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
@@ -23,6 +22,7 @@ import com.sportverify.common.exception.BizException;
 import com.sportverify.common.result.Result;
 import com.sportverify.common.result.ResultCode;
 import com.sportverify.verify.algorithm.VerifyEngine;
+import com.sportverify.verify.algorithm.model.PreprocessResult;
 import com.sportverify.verify.algorithm.model.VerdictResult;
 import com.sportverify.verify.config.VerifyProperties;
 import com.sportverify.verify.entity.Appeal;
@@ -47,6 +47,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -55,6 +56,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -98,8 +100,7 @@ class VerifyServiceTest {
         VerifyOutboxService outboxService = new VerifyOutboxService(verificationResultMapper,
                 appealMapper, outboxMapper, new VerifyEventProducer(rocketMQTemplate, payloadMapper));
         service = new VerifyService(verifyEngine, verificationResultMapper, appealMapper,
-                recordApi, outboxService, new VerifyProperties(),
-                ruleVersionService, caffeineCache, new ObjectMapper());
+                recordApi, outboxService, ruleVersionService, caffeineCache, new ObjectMapper());
     }
 
     private SportRecordDTO record(Long id, Integer status, Integer sportType, Integer version) {
@@ -122,12 +123,16 @@ class VerifyServiceTest {
 
     private void stubHappyVerify() {
         when(verificationResultMapper.initVerifying(1L)).thenReturn(1);
+        when(verificationResultMapper.finalizeVerifying(any())).thenReturn(1);
         when(recordApi.getRecordWithPoints(1L)).thenReturn(Result.success(new RecordWithPointsDTO(
                 record(1L, RecordStatus.VERIFYING.getCode(), SportType.RUNNING.getCode(), 0),
                 List.of(point()))));
-        when(ruleVersionService.getActiveRulesForUser(100L)).thenReturn(new VerifyProperties());
+        when(ruleVersionService.selectRulesForUser(100L))
+                .thenReturn(new RuleVersionService.Selection("test-version", new VerifyProperties()));
         when(verifyEngine.verify(any(), any(), any()))
-                .thenReturn(VerdictResult.builder().verdict(Verdict.PASSED).score(70).build());
+                .thenReturn(VerdictResult.builder().verdict(Verdict.PASSED).score(70)
+                        .verifiedDistanceKm(new BigDecimal("1.23"))
+                        .preprocess(new PreprocessResult()).hits(List.of()).build());
         when(recordApi.statusCallback(anyLong(), any(StatusCallbackDTO.class)))
                 .thenReturn(Result.success());
     }
@@ -151,7 +156,9 @@ class VerifyServiceTest {
         assertEquals(1L, result.getRecordId());
         assertEquals(Verdict.PASSED, result.getVerdict());
         verify(verificationResultMapper).initVerifying(1L);
-        verify(verificationResultMapper).upsert(any());
+        ArgumentCaptor<VerificationResult> savedResult = ArgumentCaptor.forClass(VerificationResult.class);
+        verify(verificationResultMapper).finalizeVerifying(savedResult.capture());
+        assertEquals(new BigDecimal("1.23"), savedResult.getValue().getVerifiedDistanceKm());
         VerifyEventOutbox row = captureOutboxRow();
         assertEquals("PENDING", row.getStatus());
         assertEquals(RecordVerifyEvents.TOPIC, row.getTopic());
@@ -162,6 +169,7 @@ class VerifyServiceTest {
         verify(recordApi).statusCallback(eq(1L), cb.capture());
         assertEquals(RecordStatus.VERIFYING.getCode(), cb.getValue().getFromStatus());
         assertEquals(RecordStatus.PASSED.getCode(), cb.getValue().getToStatus());
+        assertEquals(new BigDecimal("1.23"), cb.getValue().getVerifiedDistanceKm());
         verify(caffeineCache).put(anyString(), any());
     }
 
@@ -265,22 +273,57 @@ class VerifyServiceTest {
         VerdictResult result = service.verify(1L);
 
         assertEquals(Verdict.PASSED, result.getVerdict());
-        verify(recordApi).statusCallback(eq(1L), any(StatusCallbackDTO.class));
+        ArgumentCaptor<StatusCallbackDTO> callback = ArgumentCaptor.forClass(StatusCallbackDTO.class);
+        verify(recordApi).statusCallback(eq(1L), callback.capture());
+        assertNull(callback.getValue().getVerifiedDistanceKm());
         verify(verificationResultMapper, never()).initVerifying(anyLong());
         verify(outboxMapper, never()).insert(any(VerifyEventOutbox.class));
     }
 
+    @Test
+    void verify_lostFinalizeUsesCommittedVerdictForRecoveryWithoutPublishing() {
+        stubHappyVerify(); // 计算分支建议 PASSED，已经提交的结果为 REJECTED
+        VerificationResult committed = new VerificationResult();
+        committed.setRecordId(1L);
+        committed.setVerdict(Verdict.REJECTED.getCode());
+        committed.setScore(90);
+        committed.setVerifiedDistanceKm(new BigDecimal("0.00"));
+        when(verificationResultMapper.selectById(1L)).thenReturn(null, committed);
+        when(verificationResultMapper.finalizeVerifying(any())).thenReturn(0);
+        when(recordApi.getRecord(1L)).thenReturn(Result.success(
+                record(1L, RecordStatus.MANUAL_REVIEW.getCode(), SportType.RUNNING.getCode(), 2)));
+
+        VerdictResult result = service.verify(1L);
+
+        assertEquals(Verdict.REJECTED, result.getVerdict());
+        assertEquals(90, result.getScore());
+        ArgumentCaptor<StatusCallbackDTO> callback = ArgumentCaptor.forClass(StatusCallbackDTO.class);
+        verify(recordApi).statusCallback(eq(1L), callback.capture());
+        assertEquals(RecordStatus.MANUAL_REVIEW.getCode(), callback.getValue().getFromStatus());
+        assertEquals(RecordStatus.REJECTED.getCode(), callback.getValue().getToStatus());
+        assertEquals(2, callback.getValue().getVersion());
+        assertEquals(new BigDecimal("0.00"), callback.getValue().getVerifiedDistanceKm());
+        verify(outboxMapper, never()).insert(any(VerifyEventOutbox.class));
+        verify(caffeineCache, never()).put(anyString(), any());
+    }
+
     // ==================== 终判（维持拒绝 / 改判通过） ====================
 
-    private void stubAppeal(int targetStatus) {
+    private Appeal appeal(int status) {
         Appeal appeal = new Appeal();
         appeal.setId(9L);
         appeal.setRecordId(5L);
         appeal.setUserId(100L);
-        appeal.setStatus(AppealStatus.PENDING.getCode());
+        appeal.setStatus(status);
+        return appeal;
+    }
+
+    private void stubAppeal(int targetStatus) {
+        Appeal appeal = appeal(AppealStatus.PENDING.getCode());
         when(appealMapper.selectById(9L)).thenReturn(appeal);
         when(appealMapper.updateStatus(eq(9L), eq(AppealStatus.PENDING.getCode()),
-                eq(targetStatus), eq("admin"), anyString())).thenReturn(1);
+                eq(targetStatus), eq("admin"), nullable(String.class))).thenReturn(1);
+        when(verificationResultMapper.updateAppealVerdict(eq(5L), anyInt())).thenReturn(1);
         when(recordApi.getRecord(5L)).thenReturn(Result.success(
                 record(5L, RecordStatus.APPEALING.getCode(), SportType.RUNNING.getCode(), 1)));
         when(recordApi.statusCallback(anyLong(), any(StatusCallbackDTO.class)))
@@ -307,6 +350,7 @@ class VerifyServiceTest {
         verify(recordApi).statusCallback(eq(5L), cb.capture());
         assertEquals(RecordStatus.APPEALING.getCode(), cb.getValue().getFromStatus());
         assertEquals(RecordStatus.RE_CONFIRMED.getCode(), cb.getValue().getToStatus());
+        assertNull(cb.getValue().getVerifiedDistanceKm());
     }
 
     /** 终判改判通过（pass=true）：appeal → RE_PASSED，回调 record → RE_PASSED，排 VERIFIED 事件行（不直发） */
@@ -326,7 +370,7 @@ class VerifyServiceTest {
         verify(rocketMQTemplate, never()).syncSend(anyString(), any(Message.class));
     }
 
-    /** 非 PENDING 申诉单不可终判 */
+    /** 已终判的申诉不能切换结论。 */
     @Test
     void reviewAppeal_notPending_rejected() {
         Appeal appeal = new Appeal();
@@ -343,20 +387,16 @@ class VerifyServiceTest {
     /** 终判乐观锁冲突（影响 0 行）→ 3006，且不给未生效的终判排事件行、不回写判定主表、不失效缓存 */
     @Test
     void reviewAppeal_conflict_zeroRows_throws() {
-        Appeal appeal = new Appeal();
-        appeal.setId(9L);
-        appeal.setRecordId(5L);
-        appeal.setUserId(100L);
-        appeal.setStatus(AppealStatus.PENDING.getCode());
-        when(appealMapper.selectById(9L)).thenReturn(appeal);
-        when(appealMapper.updateStatus(anyLong(), anyInt(), anyInt(), anyString(), anyString()))
-                .thenReturn(0);
+        when(appealMapper.selectById(9L)).thenReturn(appeal(AppealStatus.PENDING.getCode()),
+                appeal(AppealStatus.RE_CONFIRMED.getCode()));
+        when(recordApi.getRecord(5L)).thenReturn(Result.success(
+                record(5L, RecordStatus.APPEALING.getCode(), SportType.RUNNING.getCode(), 1)));
 
         BizException e = assertThrows(BizException.class,
                 () -> service.reviewAppeal(9L, dto(true)));
         assertEquals(ResultCode.APPEAL_STATUS_INVALID.getCode(), e.getCode());
         verify(outboxMapper, never()).insert(any(VerifyEventOutbox.class));
-        verify(verificationResultMapper, never()).update(eq(null), any(UpdateWrapper.class));
+        verify(verificationResultMapper, never()).updateAppealVerdict(anyLong(), anyInt());
         verify(caffeineCache, never()).invalidate(anyString());
     }
 
@@ -372,16 +412,7 @@ class VerifyServiceTest {
 
         service.reviewAppeal(9L, dto);
 
-        ArgumentCaptor<UpdateWrapper<VerificationResult>> wrapper =
-                ArgumentCaptor.forClass(UpdateWrapper.class);
-        verify(verificationResultMapper).update(eq(null), wrapper.capture());
-        String sqlSet = wrapper.getValue().getSqlSet();
-        assertTrue(sqlSet.contains("verdict"), "判定主表必须回写 verdict，实测 SET=" + sqlSet);
-        java.util.Collection<Object> params = wrapper.getValue().getParamNameValuePairs().values();
-        assertTrue(params.contains(Verdict.PASSED.getCode()),
-                "改判通过 → verdict 回写为 PASSED(1)，实测参数=" + params);
-        assertTrue(wrapper.getValue().getSqlSegment().contains("record_id ="),
-                "回写须按 record_id 主键定位");
+        verify(verificationResultMapper).updateAppealVerdict(5L, Verdict.PASSED.getCode());
         verify(caffeineCache).invalidate("verify:result:5");
     }
 
@@ -397,15 +428,7 @@ class VerifyServiceTest {
 
         service.reviewAppeal(9L, dto);
 
-        ArgumentCaptor<UpdateWrapper<VerificationResult>> wrapper =
-                ArgumentCaptor.forClass(UpdateWrapper.class);
-        verify(verificationResultMapper).update(eq(null), wrapper.capture());
-        // 注意：MP 的 paramNameValuePairs 在 getSqlSet()/getSqlSegment() 渲染时才填充，须先渲染
-        String sqlSet = wrapper.getValue().getSqlSet();
-        assertTrue(sqlSet.contains("verdict"), "判定主表必须回写 verdict，实测 SET=" + sqlSet);
-        java.util.Collection<Object> params = wrapper.getValue().getParamNameValuePairs().values();
-        assertTrue(params.contains(Verdict.REJECTED.getCode()),
-                "维持原判 → verdict 回写为 REJECTED(2)，实测参数=" + params);
+        verify(verificationResultMapper).updateAppealVerdict(5L, Verdict.REJECTED.getCode());
         verify(caffeineCache).invalidate("verify:result:5");
     }
 
@@ -422,6 +445,60 @@ class VerifyServiceTest {
 
         assertEquals(AppealStatus.RE_CONFIRMED.getCode(), result.getStatus(), "pass=null 防御性按维持拒绝处理");
         assertEquals(RecordVerifyEvents.TAG_REJECTED, captureOutboxRow().getTag());
+    }
+
+    @Test
+    void reviewAppeal_beforeRecordAcceptsAppealLeavesReviewPending() {
+        when(appealMapper.selectById(9L)).thenReturn(appeal(AppealStatus.PENDING.getCode()));
+        when(recordApi.getRecord(5L)).thenReturn(Result.success(
+                record(5L, RecordStatus.REJECTED.getCode(), SportType.RUNNING.getCode(), 1)));
+
+        BizException failure = assertThrows(BizException.class, () -> service.reviewAppeal(9L, dto(true)));
+
+        assertEquals(ResultCode.RECORD_STATUS_INVALID.getCode(), failure.getCode());
+        verify(appealMapper, never()).updateStatus(anyLong(), anyInt(), anyInt(), any(), any());
+        verify(verificationResultMapper, never()).updateAppealVerdict(anyLong(), anyInt());
+        verify(outboxMapper, never()).insert(any(VerifyEventOutbox.class));
+    }
+
+    @Test
+    void reviewAppeal_whenCallbackFailedRepeatsOnlyCallbackWithOriginalReview() {
+        stubAppeal(AppealStatus.RE_PASSED.getCode());
+        when(recordApi.statusCallback(anyLong(), any(StatusCallbackDTO.class)))
+                .thenReturn(Result.failure(ResultCode.RECORD_STATUS_INVALID), Result.success());
+        AppealReviewDTO first = dto(true);
+        first.setRecheckResult("原复核结论");
+        assertThrows(BizException.class, () -> service.reviewAppeal(9L, first));
+
+        AppealReviewDTO retry = dto(true);
+        retry.setOperator("second-admin");
+        retry.setRecheckResult("重试文本");
+        AppealDTO result = service.reviewAppeal(9L, retry);
+
+        assertEquals("admin", result.getOperator());
+        assertEquals("原复核结论", result.getRecheckResult());
+        verify(appealMapper).updateStatus(9L, AppealStatus.PENDING.getCode(),
+                AppealStatus.RE_PASSED.getCode(), "admin", "原复核结论");
+        verify(verificationResultMapper).updateAppealVerdict(5L, Verdict.PASSED.getCode());
+        verify(outboxMapper).insert(any(VerifyEventOutbox.class));
+        verify(recordApi, times(2)).statusCallback(eq(5L), any(StatusCallbackDTO.class));
+    }
+
+    @Test
+    void reviewAppeal_sameDecisionWonConcurrentlyReturnsStoredReview() {
+        Appeal winner = appeal(AppealStatus.RE_PASSED.getCode());
+        winner.setOperator("first-admin");
+        when(appealMapper.selectById(9L)).thenReturn(appeal(AppealStatus.PENDING.getCode()), winner);
+        when(recordApi.getRecord(5L)).thenReturn(
+                Result.success(record(5L, RecordStatus.APPEALING.getCode(), SportType.RUNNING.getCode(), 1)),
+                Result.success(record(5L, RecordStatus.RE_PASSED.getCode(), SportType.RUNNING.getCode(), 2)));
+
+        AppealDTO result = service.reviewAppeal(9L, dto(true));
+
+        assertEquals("first-admin", result.getOperator());
+        verify(verificationResultMapper, never()).updateAppealVerdict(anyLong(), anyInt());
+        verify(outboxMapper, never()).insert(any(VerifyEventOutbox.class));
+        verify(recordApi, never()).statusCallback(anyLong(), any(StatusCallbackDTO.class));
     }
 
     private AppealReviewDTO dto(boolean pass) {

@@ -90,6 +90,7 @@ class RecordProbeTest {
             ds.setUsername("probe");
             ds.setPassword("probe");
             ds.setMaximumPoolSize(1);
+            ds.setConnectionTimeout(1000);
             ds.setInitializationFailTimeout(-1);
             ds.setPoolName("record-probe-pool");
             return ds;

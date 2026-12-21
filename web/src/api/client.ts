@@ -234,11 +234,15 @@ export async function delRecord(recordId: number | string): Promise<Result<void>
 }
 
 // ===== 记录详情指标与可见性修改（TASK-245 B22/B29） =====
-/** 记录详情基础指标：sportType/distance/duration/startTime/endTime/status/visibility */
+/** 记录详情包含申报与核定两种里程。 */
 export interface RecordDetailDTO {
   id: number
   sportType: number
   distance?: number
+  /** 核定里程（公里），为空表示暂无核定值。 */
+  verifiedDistanceKm?: number | null
+  verifiedDurationSeconds?: number | null
+  validCoverageRatio?: number | null
   duration?: number
   startTime?: string
   endTime?: string
@@ -374,8 +378,8 @@ export async function getMyStreak(): Promise<Result<MyStreakDTO>> {
 }
 
 // ===== My stats (TASK-231 add-my-stats-endpoint) =====
-// 服务端全量聚合口径（与 /my 列表分页彻底解耦）：totalCount/totalDistance/passCount 覆盖全部记录；
-// dailyDistances 为近 30 天每日里程（key=YYYY-MM-DD 升序，无记录日补 0，恒 30 键）；无记录时 passRate='0%'。
+// totalCount 覆盖全部记录。里程只统计通过或复审通过的记录，优先使用核定值。
+// dailyDistances 覆盖近 30 个自然日（YYYY-MM-DD 升序，无通过里程的日期补 0）。
 export interface MyStatsDTO {
   totalCount: number
   totalDistance: number
@@ -531,7 +535,7 @@ export async function getLeaderboardRange(start: string, size = 10, end?: string
   })
 }
 
-// ===== Segments / KOM (TASK-272 路段挑战与赛段刷榜) =====
+// ===== 赛段匹配与按版本分榜 =====
 export interface SegmentDTO {
   id: number
   name: string
@@ -540,7 +544,7 @@ export interface SegmentDTO {
   createdAt?: string
 }
 
-// 赛段冲刺成果：匹配产出（isPr/isKom 为空）与成绩上报回执（isPr/isKom 由服务端判定回填）双角色复用
+// 赛段匹配预览。
 export interface SegmentEffortDTO {
   segmentId: number
   segmentName?: string
@@ -550,8 +554,6 @@ export interface SegmentEffortDTO {
   startTime?: number
   endTime?: number
   avgSpeed?: number
-  isPr?: boolean
-  isKom?: boolean
 }
 
 export interface SegmentMatchRequestDTO {
@@ -561,14 +563,15 @@ export interface SegmentMatchRequestDTO {
   points: TrackPointDTO[]
 }
 
-// 赛段 KOM 榜条目：耗时升序，rank 1 即擂主（KOM 👑）
+// 赛段榜条目，按耗时升序。
 export interface SegmentLeaderboardDTO {
+  verified?: boolean
+  segmentVersion?: number | null
+  segmentLengthMeters?: number | null
   rank: number
   userId: number
   nickname: string
   elapsedSeconds: number
-  recordId: number
-  paceFormatted: string
 }
 
 /** 赛段列表（GET /mapmatch/segments，TASK-272）：可选 sportType 过滤；库空/库失联返回预置兜底赛段。 */
@@ -581,20 +584,16 @@ export async function matchSegments(dto: SegmentMatchRequestDTO): Promise<Result
   return api.post('/mapmatch/segments/match', dto)
 }
 
-/** 赛段 KOM 榜（GET /leaderboard/api/leaderboard/segments/{segmentId}，TASK-272）：耗时升序前 N。 */
+export async function getSegmentVersions(segmentId: number): Promise<Result<number[]>> {
+  return api.get(`/mapmatch/segments/${segmentId}/versions`)
+}
+
 export async function getSegmentLeaderboard(
   segmentId: number | string,
   size = 50,
+  version?: number,
 ): Promise<Result<SegmentLeaderboardDTO[]>> {
-  return api.get(`/leaderboard/api/leaderboard/segments/${segmentId}`, { params: { size } })
-}
-
-/** 赛段成绩上报（POST /leaderboard/api/leaderboard/segments/{segmentId}/effort，TASK-272）：幂等 PR 维护，响应回填 isPr/isKom。 */
-export async function submitSegmentEffort(
-  segmentId: number | string,
-  effort: SegmentEffortDTO,
-): Promise<Result<SegmentEffortDTO>> {
-  return api.post(`/leaderboard/api/leaderboard/segments/${segmentId}/effort`, effort)
+  return api.get(`/leaderboard/api/leaderboard/segments/${segmentId}`, { params: { size, version } })
 }
 
 export const SAMPLE_TRACK_POINTS: TrackPointDTO[] = [
@@ -643,7 +642,7 @@ export async function getTrackComparison(points: TrackPointDTO[]): Promise<Resul
 }
 
 // ===== 每周运动智能周报（TASK-274 方向四） =====
-/** 每周运动智能周报（后端 WeeklyDigestDTO 同构）：自然周聚合 + 环比 + 恢复建议 */
+/** 每周运动小结的个人指标。 */
 export interface WeeklyDigestDTO {
   userId: number
   /** user-service 不可用时为 null，前端回退 userId 渲染 */
@@ -662,13 +661,9 @@ export interface WeeklyDigestDTO {
   workoutCount: number
   /** 出勤活跃天数 0~7 */
   activeDays: number
-  /** 周里程环比（0.152 = +15.2%；前一周无数据且本周有数据为 1.0） */
-  distanceGrowthRate: number
-  /** 击败跑者比例 0.0~0.99（周跑量分位数推算） */
-  beatRatio: number
   /** 主修运动类型枚举名（RUNNING/CYCLING/WALKING；无记录 null） */
   primarySportType?: string | null
-  /** 最佳满公里配速（如 4'35"；无则为 --） */
+  /** 最快单次平均配速（如 4'35"；无则为 --） */
   fastestPaceFormatted: string
   /** 个性化体能恢复与训练建议 */
   recoveryAdvice: string
@@ -690,6 +685,7 @@ export interface ClubDTO {
   badgeUrl?: string
   creatorId: number
   creatorNickname?: string | null
+  memberRole?: 'CAPTAIN' | 'MEMBER' | null
   memberCount: number
   status: number // 1 正常，0 解散
   createdAt?: string

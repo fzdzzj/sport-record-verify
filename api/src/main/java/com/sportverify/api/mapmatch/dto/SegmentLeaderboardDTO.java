@@ -5,19 +5,17 @@ import lombok.Data;
 import java.io.Serializable;
 
 /**
- * 赛段排行榜条目 DTO（mapmatch-api 契约，TASK-272）。
+ * 历史赛段上报条目。
  *
  * <p>数据源为 Redis ZSet {@code leaderboard:segment:{segmentId}}
- * （member=userId，score=个人最好 elapsed_seconds，升序），第 1 名即赛段擂主
- * （King of the Mountain / KOM 👑）；recordId 经附属 Hash 回指完赛记录；
- * 配速由记录里程派生（耗时 / 记录距离），记录缺失时为占位符。</p>
+ * （member=userId，score=客户端上报的耗时，升序），供只读展示。</p>
  */
 @Data
 public class SegmentLeaderboardDTO implements Serializable {
 
     private static final long serialVersionUID = 1L;
 
-    /** 排名（从 1 开始，耗时升序；rank=1 即 KOM） */
+    /** 以历史上报耗时升序排列，从 1 开始。 */
     private Integer rank;
 
     /** 用户 ID（ZSet member） */
@@ -26,12 +24,18 @@ public class SegmentLeaderboardDTO implements Serializable {
     /** 昵称（经 user-service 批量查询；用户缺失时以「用户{id}」兜底） */
     private String nickname;
 
-    /** 个人最好完赛耗时（秒，ZSet score） */
+    /** 历史上报耗时（秒，ZSet score）。 */
     private Long elapsedSeconds;
 
-    /** 完赛记录 ID（附属 Hash 回指；无记录时 0） */
+    /** 兼容字段，历史条目返回 0。 */
     private Long recordId;
 
-    /** 格式化配速（分'秒"/km，由耗时与记录里程派生；里程缺失时为 "-"） */
+    private Long segmentVersion;
+
+    private Double segmentLengthMeters;
+
+    private Boolean verified;
+
+    /** 兼容字段，历史条目缺少对应赛段的可靠里程，返回 "-"。 */
     private String paceFormatted;
 }

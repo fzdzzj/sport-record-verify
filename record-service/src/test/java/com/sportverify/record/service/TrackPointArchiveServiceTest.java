@@ -17,6 +17,8 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
@@ -34,6 +36,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -64,8 +67,10 @@ class TrackPointArchiveServiceTest {
         when(redissonClient.getLock(anyString())).thenReturn(lock);
         // 真实 SimpleMeterRegistry（禁 mock MeterRegistry）：counter 读数用例直接取注册表实测
         meterRegistry = new SimpleMeterRegistry();
+        PlatformTransactionManager transactionManager = mock(PlatformTransactionManager.class);
+        when(transactionManager.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
         service = new TrackPointArchiveService(sportRecordMapper, trackPointMapper,
-                trackPointArchiveMapper, redissonClient, meterRegistry);
+                trackPointArchiveMapper, redissonClient, meterRegistry, transactionManager);
         // 无 Spring：@Value 不生效；setField 模拟产品默认（cold-days 90 / batch-records 20）
         ReflectionTestUtils.setField(service, "coldDays", 90L);
         ReflectionTestUtils.setField(service, "batchRecords", 20);
@@ -89,6 +94,8 @@ class TrackPointArchiveServiceTest {
         SportRecord c1 = record(11L, 100L);
         SportRecord c2 = record(12L, 101L);
         when(sportRecordMapper.selectList(any())).thenReturn(List.of(c1, c2));
+        when(sportRecordMapper.selectByIdForUpdate(11L)).thenReturn(c1);
+        when(sportRecordMapper.selectByIdForUpdate(12L)).thenReturn(c2);
         when(trackPointMapper.selectList(any())).thenReturn(points(5L, 100L, 2));
         when(trackPointArchiveMapper.selectCount(any())).thenReturn(0L);
         when(sportRecordMapper.update(any(), any())).thenReturn(1);
@@ -108,6 +115,67 @@ class TrackPointArchiveServiceTest {
         verify(trackPointMapper, times(2)).delete(any());
         verify(sportRecordMapper, times(2)).update(any(), any());
         assertEquals(2.0, meterRegistry.get("track.archive.migrated.records").counter().count(), 0.0001);
+    }
+
+    @Test
+    void sweepOnce_rechecksVisibleAppealWindowForOldActivity() {
+        SportRecord oldActivity = record(11L, 100L);
+        oldActivity.setStatus(RecordStatus.REJECTED.getCode());
+        oldActivity.setInitialVerdictVisibleAt(LocalDateTime.now().minusMinutes(1));
+        when(sportRecordMapper.selectList(any())).thenReturn(List.of(oldActivity));
+        when(sportRecordMapper.selectByIdForUpdate(11L)).thenReturn(oldActivity);
+
+        service.sweepOnce();
+
+        verifyNoInteractions(trackPointMapper, trackPointArchiveMapper);
+    }
+
+    @Test
+    void sweepOnce_rejectedBeforeAppealDeadline_skips() {
+        SportRecord oldRejected = record(12L, 100L);
+        oldRejected.setStatus(RecordStatus.REJECTED.getCode());
+        oldRejected.setInitialVerdictVisibleAt(LocalDateTime.now().minusDays(14).plusMinutes(1));
+        when(sportRecordMapper.selectList(any())).thenReturn(List.of(oldRejected));
+        when(sportRecordMapper.selectByIdForUpdate(12L)).thenReturn(oldRejected);
+
+        service.sweepOnce();
+
+        verifyNoInteractions(trackPointMapper, trackPointArchiveMapper);
+        verify(sportRecordMapper, never()).update(any(), any());
+    }
+
+    @Test
+    void sweepOnce_rejectedAfterAppealDeadline_archives() {
+        SportRecord oldRejected = record(13L, 100L);
+        oldRejected.setStatus(RecordStatus.REJECTED.getCode());
+        oldRejected.setInitialVerdictVisibleAt(LocalDateTime.now().minusDays(14).minusMinutes(1));
+        when(sportRecordMapper.selectList(any())).thenReturn(List.of(oldRejected));
+        when(sportRecordMapper.selectByIdForUpdate(13L)).thenReturn(oldRejected);
+        when(trackPointMapper.selectList(any())).thenReturn(points(13L, 100L, 2));
+        when(trackPointArchiveMapper.selectCount(any())).thenReturn(0L);
+        when(sportRecordMapper.update(any(), any())).thenReturn(1);
+
+        service.sweepOnce();
+
+        verify(trackPointArchiveMapper, times(1)).insertBatch(any());
+        verify(trackPointMapper, times(1)).delete(any());
+        verify(sportRecordMapper, times(1)).update(any(), any());
+        assertEquals(1.0, meterRegistry.get("track.archive.migrated.records").counter().count(), 0.0001);
+    }
+
+    @Test
+    void sweepOnce_appealAcceptanceWinsBeforeArchiveLock() {
+        SportRecord candidate = record(13L, 100L);
+        candidate.setStatus(RecordStatus.REJECTED.getCode());
+        SportRecord current = record(13L, 100L);
+        current.setStatus(RecordStatus.APPEALING.getCode());
+        when(sportRecordMapper.selectList(any())).thenReturn(List.of(candidate));
+        when(sportRecordMapper.selectByIdForUpdate(13L)).thenReturn(current);
+
+        service.sweepOnce();
+
+        verifyNoInteractions(trackPointMapper, trackPointArchiveMapper);
+        verify(sportRecordMapper, never()).update(any(), any());
     }
 
     // ==================== 调度互斥（锁未获 / 锁服务异常） ====================
@@ -208,18 +276,15 @@ class TrackPointArchiveServiceTest {
         assertEquals(1.0, meterRegistry.get("track.archive.migrated.records").counter().count(), 0.0001);
     }
 
-    /** 判别式：置标志 update 返回 0（并发竞态丢失）→ counter 不递增（防重复计数） */
+    /** 归档资格更新未生效时不搬迁轨迹，也不递增归档计数。 */
     @Test
     void archiveOne_markArchivedLostRace_counterNotIncremented() {
         SportRecord r = record(5L, 100L);
-        when(trackPointMapper.selectList(any())).thenReturn(points(5L, 100L, 2));
-        when(trackPointArchiveMapper.selectCount(any())).thenReturn(0L);
         when(sportRecordMapper.update(any(), any())).thenReturn(0);
 
         service.archiveOne(r);
 
-        verify(trackPointArchiveMapper, times(1)).insertBatch(any());
-        verify(trackPointMapper, times(1)).delete(any());
+        verifyNoInteractions(trackPointMapper, trackPointArchiveMapper);
         verify(sportRecordMapper, times(1)).update(any(), any());
         assertEquals(0.0, meterRegistry.get("track.archive.migrated.records").counter().count(), 0.0001);
     }
@@ -232,6 +297,7 @@ class TrackPointArchiveServiceTest {
         r.setId(id);
         r.setUserId(userId);
         r.setStatus(RecordStatus.PASSED.getCode());
+        r.setArchived(0);
         r.setEndTime(LocalDateTime.now().minusDays(100));
         return r;
     }

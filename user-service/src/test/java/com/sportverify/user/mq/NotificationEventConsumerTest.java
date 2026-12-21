@@ -2,6 +2,8 @@ package com.sportverify.user.mq;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.sportverify.api.event.RecordStatusChanged;
+import com.sportverify.api.record.RecordStatus;
 import com.sportverify.api.event.RecordVerifyEvents;
 import com.sportverify.api.event.VerifyEventDTO;
 import com.sportverify.user.enums.NotificationType;
@@ -63,6 +65,7 @@ class NotificationEventConsumerTest {
         consumer = new NotificationEventConsumer(notificationService, redissonClient,
                 mapper, mock(RocketMQProperties.class));
         // 消费组名经 @Value 注入，单测手工补（buildConsumer 用它构造原生消费者）
+        ReflectionTestUtils.setField(consumer, "legacyResults", true);
         ReflectionTestUtils.setField(consumer, "consumerGroup", "notification-consumer-group");
     }
 
@@ -74,6 +77,22 @@ class NotificationEventConsumerTest {
         when(msg.getMsgId()).thenReturn("msg-x");
         when(msg.getUserProperty(anyString())).thenReturn(null);
         return msg;
+    }
+
+    @Test
+    void committedAppealNotificationUsesDurableDedupWithoutRedis() throws Exception {
+        ReflectionTestUtils.setField(consumer, "legacyResults", false);
+        RecordStatusChanged event = new RecordStatusChanged("decision-1", 7L, 100L, 4,
+                RecordStatus.RE_PASSED.getCode(), LocalDateTime.now());
+        MessageExt msg = mock(MessageExt.class);
+        when(msg.getTags()).thenReturn(RecordStatusChanged.TAG);
+        when(msg.getBody()).thenReturn(mapper.writeValueAsBytes(event));
+
+        ReflectionTestUtils.invokeMethod(consumer, "handleMessage", msg);
+
+        verify(notificationService).createNotification(100L, NotificationType.RECORD_VERIFIED, 7L,
+                "你的运动记录申诉已改判通过", null, "decision-1", event.occurredAt());
+        verifyNoInteractions(redissonClient);
     }
 
     /** 消费参数：重试上限由 MQ 原生承载（maxReconsumeTimes=3），订阅 VERIFIED||REJECTED */

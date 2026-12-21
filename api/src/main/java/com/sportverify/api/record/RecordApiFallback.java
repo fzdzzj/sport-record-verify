@@ -1,6 +1,7 @@
 package com.sportverify.api.record;
 
 import com.sportverify.api.record.dto.LikeDTO;
+import com.sportverify.api.record.dto.LeaderboardRecordSource;
 import com.sportverify.api.record.dto.LikeRequestDTO;
 import com.sportverify.api.record.dto.RecordWithPointsDTO;
 import com.sportverify.api.record.dto.SportRecordDTO;
@@ -11,6 +12,8 @@ import com.sportverify.common.result.ResultCode;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.cloud.openfeign.FallbackFactory;
 import org.springframework.stereotype.Component;
+
+import java.util.List;
 
 /**
  * record-service Feign「显式失败」工厂（add-resilience-hardening）。
@@ -34,6 +37,16 @@ public class RecordApiFallback implements FallbackFactory<RecordApi> {
             @Override
             public Result<SportRecordDTO> getRecord(Long recordId) {
                 throw fail("getRecord:" + recordId, cause);
+            }
+
+            @Override
+            public Result<LeaderboardRecordSource> leaderboardSource(Long recordId) {
+                throw fail("leaderboardSource:" + recordId, cause);
+            }
+
+            @Override
+            public Result<List<Long>> leaderboardSourceIds(long afterId, int limit) {
+                throw fail("leaderboardSourceIds", cause);
             }
 
             @Override

@@ -1,7 +1,6 @@
 package com.sportverify.leaderboard.controller;
 
 import com.sportverify.api.record.dto.LeaderboardDTO;
-import com.sportverify.api.mapmatch.dto.SegmentEffortDTO;
 import com.sportverify.api.mapmatch.dto.SegmentLeaderboardDTO;
 import com.sportverify.api.user.dto.ClubLeaderboardDTO;
 import com.sportverify.api.user.dto.ClubMemberContributionDTO;
@@ -14,6 +13,7 @@ import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -21,6 +21,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.time.LocalDate;
@@ -101,36 +102,20 @@ public class LeaderboardController {
         return Result.success(leaderboardService.rangeReport(start, end, size));
     }
 
-    /**
-     * 赛段 KOM 榜（TASK-272）：{@code GET /api/leaderboard/segments/{segmentId}?size=50}。
-     * 按 elapsed_seconds 升序前 N（耗时最短 = rank 1 = 赛段擂主 KOM 👑）；昵称/配速/回指记录
-     * 由 service 组装。
-     */
+    /** 读取指定版本的正式赛段榜。未指定版本时默认读取当前榜。 */
     @GetMapping("/segments/{segmentId}")
     public Result<List<SegmentLeaderboardDTO>> segmentLeaderboard(
             @PathVariable("segmentId") Long segmentId,
-            @RequestParam(value = "size", defaultValue = "50") int size) {
-        return Result.success(leaderboardService.getSegmentLeaderboard(segmentId, size));
+            @RequestParam(value = "size", defaultValue = "50") int size,
+            @RequestParam(value = "version", required = false) Long version) {
+        return Result.success(leaderboardService.getSegmentLeaderboard(segmentId, size, version));
     }
 
-    /**
-     * 赛段成绩上报（TASK-272）：{@code POST /api/leaderboard/segments/{segmentId}/effort}。
-     * body 复用 SegmentEffortDTO（取 recordId/userId/elapsedSeconds，其余字段忽略），
-     * 响应回填 isPr/isKom 判定；auth 会话下 userId 以网关 X-User-Id 为准（body 自报值仅
-     * auth.enabled=false 的降级口径使用，复用 {@link #resolveUserId} 同款越权拦截）。
-     */
+    /** 已停用的客户端成绩上报入口，旧客户端收到明确状态。 */
     @PostMapping("/segments/{segmentId}/effort")
-    public Result<SegmentEffortDTO> submitSegmentEffort(
-            @PathVariable("segmentId") Long segmentId,
-            @RequestBody SegmentEffortDTO effort,
-            HttpServletRequest request) {
-        if (effort == null || effort.getRecordId() == null
-                || effort.getElapsedSeconds() == null || effort.getElapsedSeconds() <= 0) {
-            throw new IllegalArgumentException("赛段成绩上报必须携带 recordId 与正数 elapsedSeconds");
-        }
-        Long userId = resolveUserId(request, effort.getUserId());
-        return Result.success(leaderboardService.recordSegmentEffort(
-                segmentId, userId, effort.getRecordId(), effort.getElapsedSeconds()));
+    @ResponseStatus(HttpStatus.GONE)
+    public Result<Void> submitSegmentEffort() {
+        return Result.failure(HttpStatus.GONE.value(), "客户端赛段成绩上报已停用");
     }
 
     /**

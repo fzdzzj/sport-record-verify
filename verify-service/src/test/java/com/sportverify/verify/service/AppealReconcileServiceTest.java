@@ -16,6 +16,7 @@ import org.redisson.api.RedissonClient;
 
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.LongStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -78,7 +79,7 @@ class AppealReconcileServiceTest {
     @Test
     void reconcile_skewedAppeal_rePassed_repairsOnce() {
         Appeal appeal = appeal(10L, 1L, AppealStatus.RE_PASSED.getCode());
-        when(appealMapper.selectFinalizedBatch(100)).thenReturn(List.of(appeal));
+        when(appealMapper.selectFinalizedBatch(Long.MAX_VALUE, 100)).thenReturn(List.of(appeal));
         when(recordApi.getRecord(1L)).thenReturn(Result.success(record(RecordStatus.APPEALING.getCode(), 7)));
 
         service.reconcile();
@@ -97,7 +98,7 @@ class AppealReconcileServiceTest {
     @Test
     void reconcile_recordAlreadyRePassed_skipsCallback() {
         Appeal appeal = appeal(10L, 1L, AppealStatus.RE_PASSED.getCode());
-        when(appealMapper.selectFinalizedBatch(100)).thenReturn(List.of(appeal));
+        when(appealMapper.selectFinalizedBatch(Long.MAX_VALUE, 100)).thenReturn(List.of(appeal));
         when(recordApi.getRecord(1L)).thenReturn(Result.success(record(RecordStatus.RE_PASSED.getCode(), 7)));
 
         service.reconcile();
@@ -109,7 +110,7 @@ class AppealReconcileServiceTest {
     @Test
     void reconcile_recordOtherFinalState_skipsCallback() {
         Appeal appeal = appeal(10L, 1L, AppealStatus.RE_CONFIRMED.getCode());
-        when(appealMapper.selectFinalizedBatch(100)).thenReturn(List.of(appeal));
+        when(appealMapper.selectFinalizedBatch(Long.MAX_VALUE, 100)).thenReturn(List.of(appeal));
         when(recordApi.getRecord(1L)).thenReturn(Result.success(record(RecordStatus.PASSED.getCode(), 3)));
 
         service.reconcile();
@@ -126,7 +127,7 @@ class AppealReconcileServiceTest {
         Appeal b = appeal(2L, 200L, AppealStatus.RE_CONFIRMED.getCode());
         // 行 C：正常修复
         Appeal c = appeal(3L, 300L, AppealStatus.RE_PASSED.getCode());
-        when(appealMapper.selectFinalizedBatch(100)).thenReturn(List.of(a, b, c));
+        when(appealMapper.selectFinalizedBatch(Long.MAX_VALUE, 100)).thenReturn(List.of(a, b, c));
         when(recordApi.getRecord(100L)).thenReturn(Result.success(record(RecordStatus.APPEALING.getCode(), 1)));
         when(recordApi.getRecord(200L)).thenThrow(new RuntimeException("Feign 调用异常"));
         when(recordApi.getRecord(300L)).thenReturn(Result.success(record(RecordStatus.APPEALING.getCode(), 2)));
@@ -151,7 +152,7 @@ class AppealReconcileServiceTest {
 
         service.reconcile();
 
-        verify(appealMapper, never()).selectFinalizedBatch(anyInt());
+        verify(appealMapper, never()).selectFinalizedBatch(anyLong(), anyInt());
         verify(recordApi, never()).getRecord(anyLong());
         verify(recordApi, never()).statusCallback(anyLong(), any(StatusCallbackDTO.class));
     }
@@ -160,7 +161,7 @@ class AppealReconcileServiceTest {
     @Test
     void reconcile_skewedAppeal_reConfirmed_mapsToReConfirmed() {
         Appeal appeal = appeal(10L, 1L, AppealStatus.RE_CONFIRMED.getCode());
-        when(appealMapper.selectFinalizedBatch(100)).thenReturn(List.of(appeal));
+        when(appealMapper.selectFinalizedBatch(Long.MAX_VALUE, 100)).thenReturn(List.of(appeal));
         when(recordApi.getRecord(1L)).thenReturn(Result.success(record(RecordStatus.APPEALING.getCode(), 5)));
 
         service.reconcile();
@@ -168,5 +169,24 @@ class AppealReconcileServiceTest {
         ArgumentCaptor<StatusCallbackDTO> captor = ArgumentCaptor.forClass(StatusCallbackDTO.class);
         verify(recordApi, times(1)).statusCallback(eq(1L), captor.capture());
         assertEquals(RecordStatus.RE_CONFIRMED.getCode(), captor.getValue().getToStatus());
+    }
+
+    @Test
+    void reconcile_olderAppealBeyondFirstPageGetsRepair() {
+        List<Appeal> recent = LongStream.iterate(101L, id -> id - 1).limit(100)
+                .mapToObj(id -> appeal(id, id, AppealStatus.RE_PASSED.getCode())).toList();
+        when(appealMapper.selectFinalizedBatch(Long.MAX_VALUE, 100)).thenReturn(recent);
+        when(appealMapper.selectFinalizedBatch(2L, 100))
+                .thenReturn(List.of(appeal(1L, 1L, AppealStatus.RE_PASSED.getCode())));
+        when(recordApi.getRecord(1L)).thenReturn(Result.success(record(RecordStatus.APPEALING.getCode(), 7)));
+        when(recordApi.statusCallback(eq(1L), any(StatusCallbackDTO.class))).thenReturn(Result.success());
+
+        service.reconcile();
+        service.reconcile();
+        service.reconcile();
+
+        verify(recordApi).statusCallback(eq(1L), any(StatusCallbackDTO.class));
+        verify(appealMapper, times(2)).selectFinalizedBatch(Long.MAX_VALUE, 100);
+        verify(appealMapper).selectFinalizedBatch(2L, 100);
     }
 }

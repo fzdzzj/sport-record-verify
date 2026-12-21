@@ -70,7 +70,8 @@
         <a-alert v-if="appealResult" type="success" class="mt-2">
           <template #message>
             <div class="flex items-center justify-between">
-              <span>申诉已提交 (id: {{ appealResult.id || 'n/a' }})</span>
+              <span v-if="appealResult.id">申诉已提交（编号 {{ appealResult.id }}）</span>
+              <span v-else>申诉已受理，正在创建复核工单</span>
               <span class="text-xs text-gray-400">可在本页实时查看复核进度。</span>
             </div>
           </template>

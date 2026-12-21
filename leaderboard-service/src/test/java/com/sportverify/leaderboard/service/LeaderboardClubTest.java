@@ -183,6 +183,75 @@ class LeaderboardClubTest {
         assertEquals(0, board.get(0).getMemberCount());
     }
 
+    /** 团名 Hash 为空但积分键存在：读路径从 user-service 批量回填真实团名并写回 Hash。 */
+    @Test
+    void getClubLeaderboard_emptyNameHash_backfillsRealNamesFromUserService() {
+        Set<TypedTuple<String>> tuples = new LinkedHashSet<>(List.of(tuple("7", 15345.6)));
+        when(zSetOps.reverseRangeWithScores(OVERALL_KEY, 0, 19L)).thenReturn(tuples);
+        when(hashOps.entries(NAMES_KEY)).thenReturn(Map.of());
+        when(userApi.listClubNames(List.of(7L))).thenReturn(Result.success(Map.of(7L, "黎明跑团")));
+        when(userApi.listClubMemberCounts(any())).thenReturn(Result.success(Map.of(7L, 12)));
+
+        List<ClubLeaderboardDTO> board = service.getClubLeaderboard("overall", null);
+
+        assertEquals("黎明跑团", board.get(0).getClubName(), "回填后返回权威团名而非占位");
+        assertEquals(12, board.get(0).getMemberCount());
+        verify(userApi).listClubNames(List.of(7L));
+        verify(hashOps).putAll(NAMES_KEY, Map.of("7", "黎明跑团"));
+    }
+
+    /** user-service 不可用：读路径团名回填失败不抛错，仍返回「跑团{id}」占位名。 */
+    @Test
+    void getClubLeaderboard_nameBackfillUnavailable_keepsPlaceholder() {
+        Set<TypedTuple<String>> tuples = new LinkedHashSet<>(List.of(tuple("7", 15345.6)));
+        when(zSetOps.reverseRangeWithScores(OVERALL_KEY, 0, 19L)).thenReturn(tuples);
+        when(hashOps.entries(NAMES_KEY)).thenReturn(Map.of());
+        when(userApi.listClubNames(any())).thenThrow(new RuntimeException("user-service down"));
+
+        List<ClubLeaderboardDTO> board = service.getClubLeaderboard("overall", null);
+
+        assertEquals(1, board.size());
+        assertEquals("跑团7", board.get(0).getClubName());
+        assertEquals(15.35, board.get(0).getTotalDistanceKm());
+    }
+
+    /** 跑团改名：Hash 中已有旧名时，读路径仍以 user-service 批量返回的新名为准并覆盖缓存。 */
+    @Test
+    void getClubLeaderboard_staleCachedName_isRefreshedFromUserService() {
+        Set<TypedTuple<String>> tuples = new LinkedHashSet<>(List.of(tuple("7", 15345.6)));
+        when(zSetOps.reverseRangeWithScores(OVERALL_KEY, 0, 19L)).thenReturn(tuples);
+        Map<Object, Object> names = new LinkedHashMap<>();
+        names.put("7", "旧团名");
+        when(hashOps.entries(NAMES_KEY)).thenReturn(names);
+        when(userApi.listClubNames(List.of(7L))).thenReturn(Result.success(Map.of(7L, "新团名")));
+        when(userApi.listClubMemberCounts(any())).thenReturn(Result.success(Map.of(7L, 12)));
+
+        List<ClubLeaderboardDTO> board = service.getClubLeaderboard("overall", null);
+
+        assertEquals("新团名", board.get(0).getClubName());
+        assertEquals(15.35, board.get(0).getTotalDistanceKm());
+        verify(hashOps).putAll(NAMES_KEY, Map.of("7", "新团名"));
+    }
+
+    /** user-service 短暂不可用：保留 Redis Hash 最近一次权威团名，成员数降级 0，分数仍正确。 */
+    @Test
+    void getClubLeaderboard_userServiceUnavailable_usesCachedNameAndKeepsScore() {
+        Set<TypedTuple<String>> tuples = new LinkedHashSet<>(List.of(tuple("7", 15345.6)));
+        when(zSetOps.reverseRangeWithScores(OVERALL_KEY, 0, 19L)).thenReturn(tuples);
+        Map<Object, Object> names = new LinkedHashMap<>();
+        names.put("7", "缓存团名");
+        when(hashOps.entries(NAMES_KEY)).thenReturn(names);
+        when(userApi.listClubNames(List.of(7L))).thenThrow(new RuntimeException("user-service down"));
+        when(userApi.listClubMemberCounts(any())).thenThrow(new RuntimeException("user-service down"));
+
+        List<ClubLeaderboardDTO> board = service.getClubLeaderboard("overall", null);
+
+        assertEquals("缓存团名", board.get(0).getClubName());
+        assertEquals(15.35, board.get(0).getTotalDistanceKm());
+        assertEquals(0, board.get(0).getMemberCount());
+        verify(hashOps, never()).putAll(anyString(), any());
+    }
+
     /** weekly 读当周周一键（与 record-service 周报周一锚点同口径）。 */
     @Test
     void getClubLeaderboard_weekly_usesCurrentMondayKey() {

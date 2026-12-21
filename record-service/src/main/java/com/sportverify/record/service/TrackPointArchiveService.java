@@ -18,6 +18,8 @@ import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -30,10 +32,7 @@ import java.util.Set;
  * 冷边界（默认 90 天）且未归档。verify 判定链路前置为 VERIFYING 活跃态，
  * 恒热数据，永不与归档冲突。</p>
  *
- * <p>迁移幂等三步（无事务依赖，崩溃重入自愈）：① 归档表已有该记录数据则
- * 跳过插入；② 批插归档表（保留原雪花 id）；③ 删热表后事务外置
- * archived=1。正确性以幂等为主（同类内自调用的 @Transactional 代理不生效，
- * 不依赖事务注解）。</p>
+ * <p>候选被锁定后重读状态和申诉窗口。复制到归档表、删除热轨迹和设置标志在同一事务。</p>
  */
 @Slf4j
 @Service
@@ -54,6 +53,7 @@ public class TrackPointArchiveService {
     private final TrackPointArchiveMapper trackPointArchiveMapper;
     private final RedissonClient redissonClient;
     private final Counter migratedCounter;
+    private final TransactionTemplate transaction;
 
     @Value("${track.archive.cold-days:90}")
     private long coldDays;
@@ -61,14 +61,19 @@ public class TrackPointArchiveService {
     @Value("${track.archive.batch-records:20}")
     private int batchRecords;
 
+    @Value("${record.appeal.window-days:14}")
+    private long appealWindowDays = 14;
+
     public TrackPointArchiveService(SportRecordMapper sportRecordMapper,
             TrackPointMapper trackPointMapper,
             TrackPointArchiveMapper trackPointArchiveMapper,
-            RedissonClient redissonClient, MeterRegistry meterRegistry) {
+            RedissonClient redissonClient, MeterRegistry meterRegistry,
+            PlatformTransactionManager transactionManager) {
         this.sportRecordMapper = sportRecordMapper;
         this.trackPointMapper = trackPointMapper;
         this.trackPointArchiveMapper = trackPointArchiveMapper;
         this.redissonClient = redissonClient;
+        this.transaction = new TransactionTemplate(transactionManager);
         this.migratedCounter = Counter.builder("track.archive.migrated.records")
                 .description("Number of records archived to track_point_archive")
                 .register(meterRegistry);
@@ -104,18 +109,27 @@ public class TrackPointArchiveService {
 
     /** 单轮扫描：候选取批后逐记录迁移，单记录失败不断轮 */
     void sweepOnce() {
-        LocalDateTime cutoff = LocalDateTime.now().minusDays(coldDays);
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime cutoff = now.minusDays(coldDays);
+        LocalDateTime appealCutoff = now.minusDays(appealWindowDays);
         List<SportRecord> candidates = sportRecordMapper.selectList(
                 new LambdaQueryWrapper<SportRecord>()
                         .eq(SportRecord::getArchived, 0)
                         .in(SportRecord::getStatus, FINAL_STATUSES)
                         .isNotNull(SportRecord::getEndTime)
                         .lt(SportRecord::getEndTime, cutoff)
+                        .and(query -> query.ne(SportRecord::getStatus, RecordStatus.REJECTED.getCode())
+                                .or().le(SportRecord::getInitialVerdictVisibleAt, appealCutoff))
                         .orderByAsc(SportRecord::getId)
                         .last("LIMIT " + batchRecords));
         for (SportRecord record : candidates) {
             try {
-                archiveOne(record);
+                transaction.executeWithoutResult(tx -> {
+                    SportRecord current = sportRecordMapper.selectByIdForUpdate(record.getId());
+                    if (canArchive(current, cutoff, appealCutoff)) {
+                        archiveOne(current);
+                    }
+                });
             } catch (RuntimeException ex) {
                 log.warn("archive record failed, continue next: recordId={}",
                         record.getId(), ex);
@@ -123,13 +137,27 @@ public class TrackPointArchiveService {
         }
     }
 
+    private boolean canArchive(SportRecord record, LocalDateTime cutoff, LocalDateTime appealCutoff) {
+        if (record == null || !Integer.valueOf(0).equals(record.getArchived()) || record.getStatus() == null
+                || !FINAL_STATUSES.contains(record.getStatus()) || record.getEndTime() == null
+                || !record.getEndTime().isBefore(cutoff)) {
+            return false;
+        }
+        return record.getStatus() != RecordStatus.REJECTED.getCode()
+                || (record.getInitialVerdictVisibleAt() != null
+                && !record.getInitialVerdictVisibleAt().isAfter(appealCutoff));
+    }
+
     /**
-     * 单记录幂等迁移：热表读点 →（归档表已有则跳过插入）→ 批插 → 删热表 → 置标志。
-     * 零点记录直接置标志；置标志走 archived=0 条件更新，并发竞态安全。
+     * 锁住记录后，在同一事务置标志、迁移并删除热数据。
+     * 限定旧状态并在数据库时间上确认申诉期限，避免节点时钟偏差造成提前归档。
      */
     void archiveOne(SportRecord record) {
         Long recordId = record.getId();
         Long userId = record.getUserId();
+        if (!markArchived(record)) {
+            return;
+        }
         List<TrackPoint> hotPoints = trackPointMapper.selectList(
                 new LambdaQueryWrapper<TrackPoint>()
                         .eq(TrackPoint::getRecordId, recordId)
@@ -139,10 +167,6 @@ public class TrackPointArchiveService {
                 new LambdaQueryWrapper<TrackPointArchive>()
                         .eq(TrackPointArchive::getRecordId, recordId)
                         .eq(TrackPointArchive::getUserId, userId));
-        if (hotPoints.isEmpty() && archivedCount == 0) {
-            markArchived(recordId);
-            return;
-        }
         if (!hotPoints.isEmpty() && archivedCount == 0) {
             trackPointArchiveMapper.insertBatch(hotPoints.stream()
                     .map(this::toArchive).toList());
@@ -152,7 +176,7 @@ public class TrackPointArchiveService {
                     .eq(TrackPoint::getRecordId, recordId)
                     .eq(TrackPoint::getUserId, userId));
         }
-        markArchived(recordId);
+        migratedCounter.increment();
     }
 
     private TrackPointArchive toArchive(TrackPoint p) {
@@ -168,16 +192,15 @@ public class TrackPointArchiveService {
         return a;
     }
 
-    /** 置归档标志（条件更新防重复置位），成功才递增迁移计数器 */
-    private void markArchived(Long recordId) {
-        int rows = sportRecordMapper.update(null,
-                new LambdaUpdateWrapper<SportRecord>()
-                        .eq(SportRecord::getId, recordId)
-                        .eq(SportRecord::getArchived, 0)
-                        .set(SportRecord::getArchived, 1));
-        if (rows > 0) {
-            migratedCounter.increment();
-        }
+    private boolean markArchived(SportRecord record) {
+        return sportRecordMapper.update(null, new LambdaUpdateWrapper<SportRecord>()
+                .eq(SportRecord::getId, record.getId())
+                .eq(SportRecord::getArchived, 0)
+                .eq(SportRecord::getStatus, record.getStatus())
+                .apply(record.getStatus() == RecordStatus.REJECTED.getCode(),
+                        "initial_verdict_visible_at <= DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL {0} DAY)",
+                        appealWindowDays)
+                .set(SportRecord::getArchived, 1)) == 1;
     }
 
     private boolean tryLockQuietly(RLock lock) {

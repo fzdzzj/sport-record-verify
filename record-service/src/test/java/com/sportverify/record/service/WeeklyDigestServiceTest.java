@@ -1,6 +1,7 @@
 package com.sportverify.record.service;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.sportverify.api.record.dto.WeeklyDigestDTO;
 import com.sportverify.api.user.UserApi;
@@ -15,10 +16,10 @@ import com.sportverify.record.entity.SportRecord;
 import com.sportverify.record.mapper.SportRecordMapper;
 import com.sportverify.record.mapper.TrackPointArchiveMapper;
 import com.sportverify.record.mapper.TrackPointMapper;
-import com.sportverify.record.mq.RecordEventProducer;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import java.math.BigDecimal;
 import java.time.DayOfWeek;
@@ -32,6 +33,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -60,9 +63,8 @@ class WeeklyDigestServiceTest {
         service = new SportRecordService(sportRecordMapper,
                 mock(TrackPointMapper.class),
                 mock(TrackPointArchiveMapper.class),
-                mock(RecordEventProducer.class),
+                mock(RecordOutbox.class),
                 mock(VerifyApi.class),
-                mock(VerifyDegradeService.class),
                 userApi);
     }
 
@@ -138,6 +140,27 @@ class WeeklyDigestServiceTest {
         assertEquals(2, out.getActiveDays());
         assertEquals("RUNNING", out.getPrimarySportType());
         assertEquals("4'35\"", out.getFastestPaceFormatted());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void getWeeklyDigest_usesVerifiedDurationAndFallsBackOnlyForNull() {
+        SportRecord verified = row("2026-10-13T07:30:00", BigDecimal.valueOf(10), 3000, 1);
+        verified.setVerifiedDistanceKm(BigDecimal.valueOf(5));
+        verified.setVerifiedDurationSeconds(1350);
+        SportRecord legacy = row("2026-10-14T07:30:00", BigDecimal.valueOf(5), 1500, 1);
+        SportRecord zeroDuration = row("2026-10-15T07:30:00", BigDecimal.valueOf(5), 100, 1);
+        zeroDuration.setVerifiedDurationSeconds(0);
+        when(sportRecordMapper.selectList(any())).thenReturn(List.of(verified, legacy, zeroDuration), List.of());
+
+        WeeklyDigestDTO out = service.getWeeklyDigest(200L, 200L, MONDAY);
+
+        assertEquals(15000.0, out.getTotalDistanceMeters());
+        assertEquals(2850, out.getTotalElapsedSeconds());
+        assertEquals("4'30\"", out.getFastestPaceFormatted());
+        ArgumentCaptor<LambdaQueryWrapper<SportRecord>> queries = ArgumentCaptor.forClass(LambdaQueryWrapper.class);
+        verify(sportRecordMapper, times(2)).selectList(queries.capture());
+        assertTrue(queries.getAllValues().get(0).getSqlSelect().contains("verified_duration_seconds"));
     }
 
     /** 显式 weekStart 为周三 → 归一化到所在周周一（窗口仍为周一至周日）。 */

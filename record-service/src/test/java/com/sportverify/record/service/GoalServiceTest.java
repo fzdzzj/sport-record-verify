@@ -90,14 +90,19 @@ class GoalServiceTest {
 
         when(goalMapper.selectList(any())).thenReturn(List.of(weeklyDist, monthlyCount));
 
-        // Mock weekly records (e.g. 2 passed records = 6.0 + 8.0 = 14.0 km)
+        // 核定值非空时优先，核定为 0 的记录也按 0 计。
         SportRecord r1 = new SportRecord();
         r1.setDistance(new BigDecimal("6.00"));
         r1.setCreatedAt(LocalDate.of(2026, 10, 12).atStartOfDay()); // Mon
 
         SportRecord r2 = new SportRecord();
-        r2.setDistance(new BigDecimal("8.00"));
+        r2.setDistance(new BigDecimal("80.00"));
+        r2.setVerifiedDistanceKm(new BigDecimal("8.00"));
         r2.setCreatedAt(LocalDate.of(2026, 10, 14).atTime(10, 0));
+
+        SportRecord r3 = new SportRecord();
+        r3.setDistance(new BigDecimal("50.00"));
+        r3.setVerifiedDistanceKm(new BigDecimal("0.00"));
 
         // Mock monthly records (e.g. 6 passed records -> count = 6, target = 5 -> percent = 100 capped)
         SportRecord m1 = new SportRecord();
@@ -107,7 +112,7 @@ class GoalServiceTest {
         SportRecord m5 = new SportRecord();
         SportRecord m6 = new SportRecord();
 
-        when(sportRecordMapper.selectList(any())).thenReturn(List.of(r1, r2), List.of(m1, m2, m3, m4, m5, m6));
+        when(sportRecordMapper.selectList(any())).thenReturn(List.of(r1, r2, r3), List.of(m1, m2, m3, m4, m5, m6));
 
         List<GoalDTO> result = goalService.listGoalsWithProgress(userId, fixedDate);
         assertEquals(2, result.size());
@@ -157,6 +162,7 @@ class GoalServiceTest {
         assertNotNull(sql);
         assertEquals(true, sql.contains("user_id ="));
         assertEquals(true, sql.contains("status IN"));
+        assertTrue(captor.getValue().getSqlSelect().contains("verified_distance_km"));
     }
 
     @Test

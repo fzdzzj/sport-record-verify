@@ -105,6 +105,8 @@ pnpm install && pnpm dev   # 默认 5173，Vite 代理原样转发网关 8080
 
 ## 验证
 
+组合 Compose 部署和记录事件切换前，按 [可靠性演进与部署说明](work/mailbox/运动校验可靠性演进.md) 执行数据库迁移及消费者切换。`scripts/smoke/smoke-rocketmq-compose.sh` 在中间件启动后从独立容器验证 Broker 发现和消息往返。
+
 规则灰度发布全链路（创建版本 → 采样判定 → 秒级回滚 → 全量发布）的可复现冒烟脚本见
 [scripts/smoke/README.md](scripts/smoke/README.md)：含前置条件、执行顺序、预期输出与失败判定标准；
 一次实跑的断言/结果/关键输出见 [docs/验收证据.md](docs/验收证据.md)。

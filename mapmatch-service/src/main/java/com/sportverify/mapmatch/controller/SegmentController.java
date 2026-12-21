@@ -9,6 +9,7 @@ import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -42,6 +43,11 @@ public class SegmentController {
         return Result.success(segmentService.listSegments(sportType));
     }
 
+    @GetMapping("/segments/{id}/versions")
+    public Result<List<Long>> segmentVersions(@PathVariable("id") long id) {
+        return Result.success(segmentService.versions(id));
+    }
+
     /**
      * 赛段完赛匹配（两段式：GIST 粗筛 + 两锚精匹）。
      *
@@ -51,5 +57,15 @@ public class SegmentController {
     @PostMapping("/segments/match")
     public Result<List<SegmentEffortDTO>> match(@Valid @RequestBody SegmentMatchRequestDTO request) {
         return Result.success(segmentService.matchSegments(request));
+    }
+
+    @PostMapping("/internal/segments/match")
+    public Result<List<SegmentEffortDTO>> matchPersisted(@Valid @RequestBody SegmentMatchRequestDTO request) {
+        return Result.success(segmentService.matchFormalSegments(request));
+    }
+
+    @GetMapping("/internal/segments/{id}/version")
+    public Result<Long> segmentVersion(@PathVariable("id") long id) {
+        return Result.success(segmentService.currentVersion(id));
     }
 }

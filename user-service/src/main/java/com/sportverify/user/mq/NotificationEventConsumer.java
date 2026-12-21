@@ -1,8 +1,10 @@
 package com.sportverify.user.mq;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sportverify.api.event.RecordStatusChanged;
 import com.sportverify.api.event.RecordVerifyEvents;
 import com.sportverify.api.event.VerifyEventDTO;
+import com.sportverify.api.record.RecordStatus;
 import com.sportverify.common.trace.TraceIds;
 import com.sportverify.user.enums.NotificationType;
 import com.sportverify.user.service.NotificationService;
@@ -61,7 +63,7 @@ public class NotificationEventConsumer {
     /** 去重键前缀（TASK-262 R4 收拢：与 LikeEventConsumer 共用同一通知事件去重键域）. */
     static final String DEDUP_KEY_PREFIX = "notification:event:";
     /** 订阅表达式：VERIFIED 记录通过 / REJECTED 记录驳回 */
-    private static final String SUBSCRIBE_TAGS =
+    private static final String LEGACY_TAGS =
             RecordVerifyEvents.TAG_VERIFIED + " || " + RecordVerifyEvents.TAG_REJECTED;
 
     private final NotificationService notificationService;
@@ -72,8 +74,11 @@ public class NotificationEventConsumer {
 
     @Value("${rocketmq.name-server:127.0.0.1:9876}")
     private String nameServer;
-    @Value("${rocketmq.notification.consumer.group:notification-consumer-group}")
+    @Value("${rocketmq.notification.consumer.group:notification-record-status-group}")
     private String consumerGroup;
+
+    @Value("${rocketmq.record-status.legacy-results:false}")
+    private boolean legacyResults;
 
     private DefaultMQPushConsumer consumer;
     private ScheduledExecutorService reconnectScheduler;
@@ -118,7 +123,7 @@ public class NotificationEventConsumer {
         c.start();
         this.consumer = c;
         log.info("通知事件消费者已启动：topic={}, tags={}, group={}, namesrv={}",
-                RecordVerifyEvents.TOPIC, SUBSCRIBE_TAGS, consumerGroup, ns);
+                RecordVerifyEvents.TOPIC, subscriptionTags(), consumerGroup, ns);
     }
 
     /**
@@ -135,7 +140,7 @@ public class NotificationEventConsumer {
         // 不自建重试计数（都是消费 4 次后入死信）
         c.setMaxReconsumeTimes(MAX_RECONSUME_TIMES);
         c.setConsumeFromWhere(ConsumeFromWhere.CONSUME_FROM_FIRST_OFFSET);
-        c.subscribe(RecordVerifyEvents.TOPIC, SUBSCRIBE_TAGS);
+        c.subscribe(RecordVerifyEvents.TOPIC, subscriptionTags());
         c.registerMessageListener(new MessageListenerConcurrently() {
             @Override
             public ConsumeConcurrentlyStatus consumeMessage(List<MessageExt> msgs, ConsumeConcurrentlyContext ctx) {
@@ -152,6 +157,10 @@ public class NotificationEventConsumer {
             }
         });
         return c;
+    }
+
+    private String subscriptionTags() {
+        return legacyResults ? LEGACY_TAGS : RecordStatusChanged.TAG;
     }
 
     /** 关闭消费者与重连调度器（服务停机释放连接） */
@@ -171,6 +180,13 @@ public class NotificationEventConsumer {
         TraceIds.put(traceId);
         try {
             String body = new String(message.getBody(), StandardCharsets.UTF_8);
+            if (RecordStatusChanged.TAG.equals(message.getTags())) {
+                notifyRecordStatus(objectMapper.readValue(body, RecordStatusChanged.class));
+                return;
+            }
+            if (!legacyResults) {
+                return;
+            }
             VerifyEventDTO event;
             try {
                 event = objectMapper.readValue(body, VerifyEventDTO.class);
@@ -212,6 +228,22 @@ public class NotificationEventConsumer {
             }
         } finally {
             TraceIds.clear();
+        }
+    }
+
+    private void notifyRecordStatus(RecordStatusChanged event) {
+        Integer status = event.status();
+        if (status == null) {
+            return;
+        }
+        if (status == RecordStatus.PASSED.getCode() || status == RecordStatus.RE_PASSED.getCode()) {
+            String title = status == RecordStatus.RE_PASSED.getCode() ? "你的运动记录申诉已改判通过" : "你的运动记录已通过校验";
+            notificationService.createNotification(event.userId(), NotificationType.RECORD_VERIFIED,
+                    event.recordId(), title, null, event.eventId(), event.occurredAt());
+        } else if (status == RecordStatus.REJECTED.getCode() || status == RecordStatus.RE_CONFIRMED.getCode()) {
+            String title = status == RecordStatus.RE_CONFIRMED.getCode() ? "你的运动记录申诉终审维持原判" : "你的运动记录未通过校验";
+            notificationService.createNotification(event.userId(), NotificationType.RECORD_REJECTED,
+                    event.recordId(), title, null, event.eventId(), event.occurredAt());
         }
     }
 

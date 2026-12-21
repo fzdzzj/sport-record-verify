@@ -53,6 +53,43 @@ class VerifyEngineTest {
         assertTrue(r.isFinal());
     }
 
+    @Test
+    void verifiedDistanceOnlyAddsAcceptedSegments() {
+        List<TrackPointDTO> points = injectDrift(track(0, 0, 3, 11.0, 2.0, 0), 1);
+
+        VerdictResult result = engine.verify(points, new VerifyProperties());
+
+        assertEquals(1, result.getPreprocess().getDriftRemoved());
+        assertEquals(new BigDecimal("0.02"), result.getVerifiedDistanceKm());
+    }
+
+    @Test
+    void trackWithoutValidSegmentHasKnownZeroDistance() {
+        VerdictResult result = engine.verify(track(0, 0, 1, 11.0, 2.0, 0), new VerifyProperties());
+
+        assertEquals(new BigDecimal("0.00"), result.getVerifiedDistanceKm());
+    }
+
+    @Test
+    void unrepresentablyLargeDistanceGetsNoMileageCredit() {
+        List<TrackPointDTO> damaged = new ArrayList<>();
+        for (int i = 0; i <= 100; i++) {
+            TrackPointDTO point = new TrackPointDTO();
+            point.setSeq(i);
+            point.setLat(BigDecimal.ZERO);
+            point.setLng(BigDecimal.valueOf(i % 2 == 0 ? 0 : 179));
+            point.setTs(i * 2_000_000_000L);
+            damaged.add(point);
+        }
+
+        VerifyProperties permissive = new VerifyProperties();
+        permissive.getRules().setMaxSampleGapSeconds(2_000_000);
+        VerdictResult result = engine.verify(damaged, permissive);
+
+        assertTrue(result.getPreprocess().getValidDistanceMeters() > 1_000_000_000);
+        assertEquals(new BigDecimal("0.00"), result.getVerifiedDistanceKm());
+    }
+
     /** T2：匀速 6 m/s 刷里程 → 滑动窗口均速 >5.5 持续 ≥10 窗口 → R1 HARD → REJECTED（score 70） */
     @Test
     void t2_uniformSpeedRejectedByR1() {
@@ -100,14 +137,35 @@ class VerifyEngineTest {
         assertEquals(70, r.getScore());
     }
 
-    /** T5：折返刷里程（累计/直线 >3.0）→ R4 SOFT → REJECTED（score 60） */
+    /** 单独的折返形状只记录证据。 */
     @Test
-    void t5_returnTrackRejectedByR4() {
+    void t5_returnTrackDoesNotFailFromR4Alone() {
         VerdictResult r = engine.verify(returnTrack(), new VerifyProperties());
         assertTrue(r.getHits().stream().anyMatch(
                 h -> "R4_DISTANCE".equals(h.getRule()) && h.getLevel() == RuleLevel.SOFT));
-        assertEquals(Verdict.REJECTED, r.getVerdict());
+        assertEquals(Verdict.PASSED, r.getVerdict());
         assertEquals(60, r.getScore()); // 50 + 10×1(SOFT)
+    }
+
+    @Test
+    void closedRunningAndCyclingLoopsMayPassDespiteLowEndpointDisplacement() {
+        List<TrackPointDTO> loop = new ArrayList<>();
+        for (int i = 0; i <= 120; i++) {
+            double angle = i * (2 * Math.PI / 120);
+            TrackPointDTO point = new TrackPointDTO();
+            point.setSeq(i);
+            point.setLat(BigDecimal.valueOf(Math.cos(angle) * 0.001));
+            point.setLng(BigDecimal.valueOf(Math.sin(angle) * 0.001));
+            point.setTs(1_700_000_000_000L + 2_000L * i);
+            loop.add(point);
+        }
+        for (SportType type : List.of(SportType.RUNNING, SportType.CYCLING)) {
+            VerdictResult verdict = engine.verify(loop, new VerifyProperties(), type);
+            assertEquals(Verdict.PASSED, verdict.getVerdict());
+            assertEquals("HIT", verdict.getRuleOutcomes().get("R4_DISTANCE"));
+            assertEquals(240, verdict.getVerifiedDurationSeconds());
+            assertEquals(new BigDecimal("1.0000"), verdict.getValidCoverageRatio());
+        }
     }
 
     /** R2 场景：飞点拼接（Δv/Δt>3 出现 ≥3 次）→ R2 SOFT → 默认 REJECTED */

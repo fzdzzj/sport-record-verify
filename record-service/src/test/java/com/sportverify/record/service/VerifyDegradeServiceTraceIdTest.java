@@ -74,7 +74,7 @@ class VerifyDegradeServiceTraceIdTest {
             seenDuringProbe.set(TraceIds.current());
             return Result.success();
         });
-        when(recordEventProducer.publishSubmitted(1L, 100L)).thenReturn(true);
+        when(recordEventProducer.publishSubmittedSync(1L, 100L)).thenReturn(true);
 
         service.compensateStuckVerifying();
 
@@ -116,7 +116,7 @@ class VerifyDegradeServiceTraceIdTest {
             seenDuringProbe.set(TraceIds.current());
             return Result.success();
         });
-        when(recordEventProducer.publishSubmitted(anyLong(), anyLong())).thenReturn(true);
+        when(recordEventProducer.publishSubmittedSync(anyLong(), anyLong())).thenReturn(true);
 
         service.compensateStuckVerifying();
 

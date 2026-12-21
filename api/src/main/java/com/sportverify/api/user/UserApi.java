@@ -106,15 +106,15 @@ public interface UserApi {
      * 跑团（一人一团约束下至多一行），<b>未入团返回 {@code Result.success(null)}</b>（data=null，
      * 不是 404）；跑团行缺失（脏数据）同样返回 null。
      *
-     * <p>消费方两组：record-service 在运动记录终态迁移后据此判断是否需要上报跑团里程
-     * （未入团跳过，见 {@code ClubDistanceSettleService}）；leaderboard-service 组装团队榜
-     * 时作为单团定位入口。</p>
+     * <p>记录服务的终态任务据此定位里程归属，明确未入团时结束任务。</p>
      *
-     * <p>降级（{@link UserApiFallback}）：user-service 不可用时同样返回 data=null（视作未入团），
-     * 使里程入账旁路自然跳过——宁少记不误记，且不得阻断状态回调主链路。</p>
+     * <p>用户服务不可用时，{@link UserApiFallback} 返回非成功码，供入账任务重试。</p>
      */
     @GetMapping("/clubs/user/{userId}")
     Result<ClubDTO> getClubByUserId(@PathVariable("userId") Long userId);
+
+    @GetMapping("/clubs/user/{userId}/at")
+    Result<ClubDTO> getClubAt(@PathVariable("userId") Long userId, @RequestParam("at") String activityTime);
 
     /**
      * 跑团成员数批查（TASK-276 R4）：{@code ids} 为 clubId 列表，返回 clubId→member_count
@@ -125,4 +125,17 @@ public interface UserApi {
      */
     @GetMapping("/clubs/member-counts")
     Result<Map<Long, Integer>> listClubMemberCounts(@RequestParam("ids") List<Long> ids);
+
+    /**
+     * 跑团名称批查：{@code ids} 为 clubId 列表，返回仍存在的 clubId→name 映射；
+     * 包含已解散但 {@code running_club} 行仍保留的跑团（历史榜展示依据）；
+     * 行被物理删除的跑团不出现在结果中（消费方按缺失占位/跳过）。
+     *
+     * <p>供 leaderboard-service 在团名缓存 Hash（{@code leaderboard:club:names}）丢失/缺项时
+     * 或跑团改名后从权威源 {@code running_club} 一次批量刷新，并在 Redis 读路径/定时对账写回缓存。
+     * 降级（{@link UserApiFallback}）：user-service 不可用时返回空表（读路径以「跑团{id}」占位，
+     * 不阻断榜单）。</p>
+     */
+    @GetMapping("/clubs/names")
+    Result<Map<Long, String>> listClubNames(@RequestParam("ids") List<Long> ids);
 }

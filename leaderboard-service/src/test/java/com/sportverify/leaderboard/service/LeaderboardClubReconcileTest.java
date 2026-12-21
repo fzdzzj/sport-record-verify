@@ -1,6 +1,7 @@
 package com.sportverify.leaderboard.service;
 
 import com.sportverify.api.user.UserApi;
+import com.sportverify.common.result.Result;
 import com.sportverify.leaderboard.entity.ClubDistanceContribution;
 import com.sportverify.leaderboard.mapper.ClubDistanceContributionMapper;
 import com.sportverify.leaderboard.mapper.LeaderboardContributionMapper;
@@ -18,6 +19,7 @@ import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.springframework.cache.Cache;
 import org.springframework.cache.CacheManager;
+import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.data.redis.core.ZSetOperations.TypedTuple;
@@ -69,6 +71,7 @@ class LeaderboardClubReconcileTest {
     private static final String OVERALL_KEY = LeaderboardService.CLUB_OVERALL_ZSET_KEY;
     private static final String WEEKLY_PREFIX = LeaderboardService.CLUB_WEEKLY_ZSET_KEY_PREFIX;
     private static final String MEMBER_PREFIX = LeaderboardService.CLUB_MEMBER_ZSET_KEY_PREFIX;
+    private static final String NAMES_KEY = LeaderboardService.CLUB_NAMES_HASH_KEY;
 
     private SportRecordMapper sportRecordMapper;
     private LeaderboardContributionMapper contributionMapper;
@@ -76,6 +79,8 @@ class LeaderboardClubReconcileTest {
     private ClubDistanceContributionMapper clubAnchorMapper;
     private StringRedisTemplate redis;
     private ZSetOperations<String, String> zSetOps;
+    private HashOperations<String, Object, Object> hashOps;
+    private UserApi userApi;
     private CacheManager cacheManager;
     private LeaderboardService service;
 
@@ -88,11 +93,14 @@ class LeaderboardClubReconcileTest {
         clubAnchorMapper = mock(ClubDistanceContributionMapper.class);
         redis = mock(StringRedisTemplate.class);
         zSetOps = mock(ZSetOperations.class);
+        hashOps = mock(HashOperations.class);
+        userApi = mock(UserApi.class);
         cacheManager = mock(CacheManager.class);
         RLock lock = mock(RLock.class);
         RedissonClient redissonClient = mock(RedissonClient.class);
 
         when(redis.opsForZSet()).thenReturn(zSetOps);
+        when(redis.opsForHash()).thenReturn(hashOps);
         when(cacheManager.getCache(LeaderboardService.OVERALL_CACHE_NAME)).thenReturn(mock(Cache.class));
         // RLock.tryLock 声明 throws InterruptedException，用 doReturn 规避检查型异常
         doReturn(true).when(lock).tryLock(anyLong(), anyLong(), any(TimeUnit.class));
@@ -101,7 +109,7 @@ class LeaderboardClubReconcileTest {
         when(zSetOps.removeRange(anyString(), anyLong(), anyLong())).thenReturn(0L);
 
         service = new LeaderboardService(sportRecordMapper, contributionMapper, dailySummaryMapper,
-                redis, redissonClient, mock(UserApi.class), cacheManager, clubAnchorMapper);
+                redis, redissonClient, userApi, cacheManager, clubAnchorMapper);
     }
 
     private static ClubDistanceContribution row(Long clubId, LocalDate weekStart, Long userId, String meters) {
@@ -230,6 +238,29 @@ class LeaderboardClubReconcileTest {
         Map<String, Map<String, Double>> added = captureZadds();
         assertEquals(42.5, added.get(LeaderboardService.OVERALL_ZSET_KEY).get("100"), "个人总榜照常纠偏");
         verify(dailySummaryMapper).upsertFromActiveContributions(anyInt());
+    }
+
+    /** 团名 Hash 为空：对账恢复积分的同时从 user-service 批量补齐团名并写回 Hash。 */
+    @Test
+    void settle_recoversClubNamesWhenRedisNameHashEmpty() {
+        LocalDate monday = currentWeekStart();
+        when(clubAnchorMapper.selectCreditedClubSummaries(CREDITED))
+                .thenReturn(List.of(row(7L, null, null, "15000"), row(9L, null, null, "3000")));
+        when(clubAnchorMapper.selectCreditedWeeklySummaries(CREDITED))
+                .thenReturn(List.of(row(7L, monday, null, "15000"), row(9L, monday, null, "3000")));
+        when(clubAnchorMapper.selectCreditedMemberSummaries(CREDITED))
+                .thenReturn(List.of(row(7L, null, 100L, "12000"), row(7L, null, 101L, "3000"),
+                        row(9L, null, 200L, "3000")));
+        when(hashOps.entries(NAMES_KEY)).thenReturn(Map.of());
+        when(userApi.listClubNames(any())).thenReturn(Result.success(Map.of(7L, "黎明跑团", 9L, "夜跑团")));
+
+        service.settleAndReconcile();
+
+        Map<String, Map<String, Double>> added = captureZadds();
+        assertEquals(15000.0, added.get(OVERALL_KEY).get("7"), "积分照常恢复");
+        assertEquals(3000.0, added.get(OVERALL_KEY).get("9"));
+        verify(userApi).listClubNames(any());
+        verify(hashOps).putAll(NAMES_KEY, Map.of("7", "黎明跑团", "9", "夜跑团"));
     }
 
     // ==================== 只读 Mapper SQL 契约 ====================

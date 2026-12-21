@@ -44,6 +44,19 @@ public interface LeaderboardContributionMapper extends BaseMapper<LeaderboardCon
                      @Param("fromStatus") Integer fromStatus,
                      @Param("toStatus") Integer toStatus);
 
+    /** 回撤前在同一条写语句重查资格，覆盖状态读取后又完成改判的竞态。 */
+    @Update("""
+            UPDATE leaderboard_contribution c
+            LEFT JOIN sport_record r ON r.id = c.record_id
+            SET c.status = #{toStatus}
+            WHERE c.record_id = #{recordId} AND c.status = #{fromStatus}
+              AND (r.status IS NULL OR r.status NOT IN (#{passed}, #{appealPassed})
+                   OR COALESCE(r.verified_distance_km, r.distance, 0) <= 0)
+            """)
+    int reverseIfIneligible(@Param("recordId") long recordId, @Param("fromStatus") int fromStatus,
+                            @Param("toStatus") int toStatus, @Param("passed") int passed,
+                            @Param("appealPassed") int appealPassed);
+
     /**
      * 重激活（E24 R6，申诉改判通过方向 ROLLED_BACK → ACTIVE）：升级状态<b>并把 settled_at 置 NULL</b>。
      *
@@ -100,6 +113,16 @@ public interface LeaderboardContributionMapper extends BaseMapper<LeaderboardCon
             "WHERE lc.status = #{status} " +
             "AND NOT EXISTS (SELECT 1 FROM sport_record sr WHERE sr.id = lc.record_id)")
     List<UserMileage> selectOrphanContributions(@Param("status") Integer status);
+
+    /** A missing local snapshot during backfill does not establish that the source record was deleted. */
+    @Update("""
+            UPDATE leaderboard_contribution lc JOIN sport_record sr ON sr.id = lc.record_id
+            SET lc.status = #{rolledBack}
+            WHERE lc.status = #{active} AND (sr.status IS NULL OR sr.status NOT IN (#{passed}, #{appealPassed})
+                OR COALESCE(sr.verified_distance_km, sr.distance, 0) <= 0)
+            """)
+    int rollBackIneligibleSnapshots(@Param("active") int active, @Param("rolledBack") int rolledBack,
+                                    @Param("passed") int passed, @Param("appealPassed") int appealPassed);
 
     /**
      * 日期范围榜单聚合（TASK-209）：{@code status = ACTIVE} 且 {@code settled_at} 落入

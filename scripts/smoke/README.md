@@ -1,5 +1,23 @@
 # 功能冒烟脚本（scripts/smoke/）
 
+## 记录业务与故障恢复
+
+在鉴权开启的一次性 Compose 栈中运行，使用 Node.js 22。脚本会注册测试账号、导入 PostGIS 测试路网和赛段，并经网关验证提交、判定、申诉、通知和回撤。
+
+```bash
+compose=(docker compose -f docker-compose.yml -f docker-compose.services.yml)
+SMOKE_MYSQL_CONTAINER="$("${compose[@]}" ps -q mysql)" \
+SMOKE_POSTGIS_CONTAINER="$("${compose[@]}" ps -q postgis)" \
+node scripts/smoke/smoke-record-workflow.mjs
+```
+
+- `SMOKE_ADVANCED=true` 在启用 `leaderboard_db` 独立模式时验证提交幂等、核定证据、统计、跑团移交和换团后补传的跨周里程、持久点赞，以及正式赛段换版、历史榜与撤回。独立模式配置见[部署说明](../../work/mailbox/运动校验可靠性演进.md)。
+- `SMOKE_FAULTS=true` 需要同时设置 `SMOKE_RECORD_CONTAINER` 和 `SMOKE_BROKER_CONTAINER`。脚本重投旧拒绝，暂停 Broker 并终止记录容器，再核对恢复后的判定、锚点和积分。`SMOKE_LEADERBOARD_METRICS_URL` 默认读取 `http://127.0.0.1:8084/actuator/prometheus`。
+- `SMOKE_APPEAL_RECOVERY=true` 需要设置 `SMOKE_RECORD_CONTAINER`、`SMOKE_VERIFY_CONTAINER`，以默认 14 天申诉窗口和较短归档间隔（如 `TRACK_ARCHIVE_INTERVAL_MS=500`）启动一次性栈。脚本暂停审核服务，并在申诉受理后跨过归档截止点、终止记录进程，再验证重启后的建单、幂等、终审和冷归档。
+- `SMOKE_LOAD_COUNT=40` 可加跑混合小样本，输出 HTTP 受理与观测到终态、投影的 P95。终态及投影按数据库轮询，因此读数是观测上界。
+
+## 规则灰度发布
+
 规则灰度发布链路（创建版本 → 采样判定 → 秒级回滚 → 全量发布）的端到端冒烟，
 覆盖 Redis 失效广播、MQ 异步判定、契约错误码与库表终态证据抽取。
 

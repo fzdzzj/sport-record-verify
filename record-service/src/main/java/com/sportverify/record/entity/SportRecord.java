@@ -23,8 +23,11 @@ public class SportRecord {
     @TableId(type = IdType.AUTO)
     private Long id;
 
-    /** 客户端幂等键（uk_request_id 唯一） */
+    /** 客户端幂等键，在所属用户内唯一。 */
     private String requestId;
+
+    /** 规范化申报内容指纹，迁移前记录为空。 */
+    private String requestFingerprint;
 
     /** 所属用户（轨迹分片路由键来源） */
     private Long userId;
@@ -40,6 +43,19 @@ public class SportRecord {
 
     /** 距离（公里） */
     private BigDecimal distance;
+
+    /** 初判以有效轨迹核定的距离（公里）。历史未核定记录为空。 */
+    private BigDecimal verifiedDistanceKm;
+
+    private Integer verifiedDurationSeconds;
+
+    private BigDecimal validCoverageRatio;
+
+    /** 初判状态在记录库提交时设置，作为用户申诉窗口的起点。 */
+    private LocalDateTime initialVerdictVisibleAt;
+
+    /** 首次受理的申诉理由，在审核服务建单前也可恢复。 */
+    private String appealReason;
 
     /** 时长（秒） */
     private Integer duration;
@@ -58,4 +74,8 @@ public class SportRecord {
 
     /** 创建时间 */
     private LocalDateTime createdAt;
+
+    public BigDecimal verifiedOrSubmittedDistanceKm() {
+        return verifiedDistanceKm == null ? distance : verifiedDistanceKm;
+    }
 }

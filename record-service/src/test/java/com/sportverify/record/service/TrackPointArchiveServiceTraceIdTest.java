@@ -10,6 +10,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
@@ -51,8 +53,10 @@ class TrackPointArchiveServiceTraceIdTest {
                 .thenReturn(lock);
         // RLock.tryLock 声明 throws InterruptedException，用 doReturn 规避检查型异常
         doReturn(true).when(lock).tryLock();
+        PlatformTransactionManager transactionManager = mock(PlatformTransactionManager.class);
+        when(transactionManager.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
         service = new TrackPointArchiveService(sportRecordMapper, trackPointMapper,
-                trackPointArchiveMapper, redissonClient, new SimpleMeterRegistry());
+                trackPointArchiveMapper, redissonClient, new SimpleMeterRegistry(), transactionManager);
     }
 
     @AfterEach

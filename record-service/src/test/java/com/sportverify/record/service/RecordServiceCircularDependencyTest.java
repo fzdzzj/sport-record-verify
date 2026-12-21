@@ -9,7 +9,6 @@ import com.sportverify.record.mapper.SportRecordMapper;
 import com.sportverify.record.mapper.TrackPointArchiveMapper;
 import com.sportverify.record.mapper.TrackPointMapper;
 import com.sportverify.record.mq.LikeEventProducer;
-import com.sportverify.record.mq.RecordEventProducer;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
@@ -70,7 +69,7 @@ class RecordServiceCircularDependencyTest {
                 .addFirst(new MapPropertySource(STRICT_MODE_PROPERTY_SOURCE,
                         Map.of(ALLOW_CIRCULAR_PROPERTY, "false")));
         registerInfrastructureMocks();
-        context.register(SportRecordService.class, RecordLikeService.class);
+        context.register(SportRecordService.class, RecordLikeService.class, RecordAppealAcceptance.class);
         // 轻量上下文无 SpringApplication 绑定：读回环境属性等价应用到 BeanFactory
         boolean allowCircular = Boolean.parseBoolean(
                 context.getEnvironment().getProperty(ALLOW_CIRCULAR_PROPERTY, "true"));
@@ -116,7 +115,8 @@ class RecordServiceCircularDependencyTest {
         context.registerBean(TrackPointArchiveMapper.class,
                 () -> Mockito.mock(TrackPointArchiveMapper.class));
         context.registerBean(RecordLikeMapper.class, () -> Mockito.mock(RecordLikeMapper.class));
-        context.registerBean(RecordEventProducer.class, () -> Mockito.mock(RecordEventProducer.class));
+        context.registerBean(RecordOutbox.class, () -> Mockito.mock(RecordOutbox.class));
+        context.registerBean(RecordFlowMetrics.class, () -> Mockito.mock(RecordFlowMetrics.class));
         context.registerBean(LikeEventProducer.class, () -> Mockito.mock(LikeEventProducer.class));
         context.registerBean(VerifyApi.class, () -> Mockito.mock(VerifyApi.class));
         context.registerBean(VerifyDegradeService.class, () -> Mockito.mock(VerifyDegradeService.class));
