@@ -58,6 +58,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -527,6 +528,74 @@ class LeaderboardServiceTest {
         verifyNoInteractions(sportRecordMapper, contributionMapper, dailySummaryMapper);
         verifyNoInteractions(redissonClient);
         verifyNoInteractions(redis);
+    }
+
+    @Test
+    void reconcileRecordSources_repairsOnlyMissingLocalAndRemoteIds() {
+        LeaderboardSourceSync sourceSync = mock(LeaderboardSourceSync.class);
+        when(sourceSync.enabled()).thenReturn(true);
+        when(sourceSync.remoteIds(0L, 200)).thenReturn(List.of(1L, 2L, 3L));
+        when(sourceSync.remoteIds(3L, 200)).thenReturn(List.of());
+        when(sourceSync.localIds(0L, 200)).thenReturn(List.of(1L, 3L, 4L));
+        when(sourceSync.localIds(4L, 200)).thenReturn(List.of());
+        service.setSourceSync(sourceSync);
+
+        service.reconcileRecordSources();
+
+        verify(sourceSync).refresh(2L, 0);
+        verify(sourceSync).refresh(4L, 0);
+        verify(sourceSync, never()).refresh(1L, 0);
+        verify(sourceSync, never()).refresh(3L, 0);
+    }
+
+    @Test
+    void reconcileRecordSources_retriesFailedMissingIdOnNextSweep() {
+        LeaderboardSourceSync sourceSync = mock(LeaderboardSourceSync.class);
+        when(sourceSync.enabled()).thenReturn(true);
+        when(sourceSync.remoteIds(0L, 200)).thenReturn(List.of(10L, 11L));
+        when(sourceSync.remoteIds(11L, 200)).thenReturn(List.of());
+        when(sourceSync.localIds(0L, 200)).thenReturn(List.of(), List.of(11L));
+        when(sourceSync.localIds(11L, 200)).thenReturn(List.of());
+        doThrow(new RuntimeException("source API unavailable")).doNothing().when(sourceSync).refresh(10L, 0);
+        service.setSourceSync(sourceSync);
+
+        service.reconcileRecordSources();
+        service.reconcileRecordSources();
+
+        verify(sourceSync, times(2)).refresh(10L, 0);
+        verify(sourceSync, times(1)).refresh(11L, 0);
+    }
+
+    @Test
+    void reconcileRecordSources_repairsAcrossRemotePageBoundary() {
+        LeaderboardSourceSync sourceSync = mock(LeaderboardSourceSync.class);
+        when(sourceSync.enabled()).thenReturn(true);
+        List<Long> firstPage = LongStream.rangeClosed(1, 200).boxed().toList();
+        when(sourceSync.remoteIds(0L, 200)).thenReturn(firstPage);
+        when(sourceSync.remoteIds(200L, 200)).thenReturn(List.of(201L));
+        when(sourceSync.remoteIds(201L, 200)).thenReturn(List.of());
+        when(sourceSync.localIds(0L, 200)).thenReturn(firstPage);
+        when(sourceSync.localIds(200L, 200)).thenReturn(List.of());
+        service.setSourceSync(sourceSync);
+
+        service.reconcileRecordSources();
+
+        verify(sourceSync).refresh(201L, 0);
+        verify(sourceSync, times(1)).refresh(anyLong(), anyInt());
+    }
+
+    @Test
+    void repairMissingContributionsWalksAllPagesUntilQueueEmpty() {
+        when(sportRecordMapper.selectMissingEligibleIds(0L, RecordStatus.PASSED.getCode(),
+                RecordStatus.RE_PASSED.getCode(), ContributionStatus.ACTIVE.getCode(), 200))
+                .thenReturn(LongStream.rangeClosed(1, 200).boxed().toList());
+        when(sportRecordMapper.selectMissingEligibleIds(200L, RecordStatus.PASSED.getCode(),
+                RecordStatus.RE_PASSED.getCode(), ContributionStatus.ACTIVE.getCode(), 200))
+                .thenReturn(List.of(201L));
+
+        service.repairMissingContributions();
+
+        verify(contributionMapper).selectById(201L);
     }
 
     /** 非法入参：未知 type / friend 缺 userId → 400（IllegalArgumentException） */

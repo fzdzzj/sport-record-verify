@@ -12,7 +12,12 @@ import java.util.List;
 public interface LeaderboardSourceMapper {
     @Select("SELECT DATABASE()")
     String currentSchema();
-    @Select("SELECT version FROM sport_record WHERE id = #{id} FOR UPDATE")
+    /**
+     * Plain snapshot read. The record-level Redis lock serializes writers; a locking
+     * read on an absent primary key takes a gap lock and two adjacent missing rows can
+     * deadlock each other on the following insert.
+     */
+    @Select("SELECT version FROM sport_record WHERE id = #{id}")
     Integer currentVersion(@Param("id") long recordId);
 
     @Insert("""
@@ -20,10 +25,15 @@ public interface LeaderboardSourceMapper {
                 verified_distance_km, valid_coverage_ratio)
             VALUES (#{id}, #{userId}, #{status}, #{version}, #{visibility}, #{sportType},
                 #{distance}, #{verifiedDistanceKm}, #{validCoverageRatio})
-            ON DUPLICATE KEY UPDATE user_id = VALUES(user_id), status = VALUES(status),
-                visibility = VALUES(visibility), sport_type = VALUES(sport_type), distance = VALUES(distance),
-                verified_distance_km = VALUES(verified_distance_km),
-                valid_coverage_ratio = VALUES(valid_coverage_ratio), version = VALUES(version)
+            ON DUPLICATE KEY UPDATE
+                user_id = IF(VALUES(version) >= version, VALUES(user_id), user_id),
+                status = IF(VALUES(version) >= version, VALUES(status), status),
+                visibility = IF(VALUES(version) >= version, VALUES(visibility), visibility),
+                sport_type = IF(VALUES(version) >= version, VALUES(sport_type), sport_type),
+                distance = IF(VALUES(version) >= version, VALUES(distance), distance),
+                verified_distance_km = IF(VALUES(version) >= version, VALUES(verified_distance_km), verified_distance_km),
+                valid_coverage_ratio = IF(VALUES(version) >= version, VALUES(valid_coverage_ratio), valid_coverage_ratio),
+                version = GREATEST(version, VALUES(version))
             """)
     int saveRecord(LeaderboardRecordSource source);
 

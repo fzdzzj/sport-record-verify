@@ -116,7 +116,8 @@ public class LeaderboardService {
     private static final long SETTLE_FIXED_DELAY_MS = 10 * 60_000;
     /** 结算首跑延迟：1min（启动后先给事件消费留写入窗口） */
     private static final long SETTLE_INITIAL_DELAY_MS = 60_000;
-    private static final int MISSING_CONTRIBUTION_BATCH = 50;
+    /** Authoritative source/local ID sweep page size (also used by local missing-anchor repair). */
+    private static final int SOURCE_RECOVERY_BATCH = 200;
     /** B18：总榜 ZSet 最大保留成员数（结算末尾容量截断保护，保留前 10,000 名） */
     private static final long OVERALL_ZSET_MAX = 10_000;
     /** B18：scan 游标分批遍历批次大小（避免整榜 range(0,-1) 倾倒进 JVM 堆） */
@@ -156,9 +157,6 @@ public class LeaderboardService {
      * 「曾入账」是历史事实，孤儿记录仅经汇总 JOIN 存活过滤剔出榜单。
      */
     private final ClubDistanceContributionMapper clubDistanceContributionMapper;
-    private long missingContributionCursor;
-    private long remoteSourceCursor;
-    private long localSourceCursor;
     private LeaderboardSourceSync sourceSync;
     private SegmentEffortService segmentEffortService;
     /**
@@ -265,47 +263,138 @@ public class LeaderboardService {
         }
     }
 
-    @Scheduled(fixedDelayString = "${leaderboard.projection.scan-interval-ms:30000}", initialDelay = 10000)
+    /**
+     * Authoritative projection sweep. Each cycle merges the complete remote source ID
+     * stream with the local read-model stream and repairs IDs present on only one side.
+     * A missing local snapshot (for example after consumer retry exhaustion) is therefore
+     * discovered regardless of how far a per-page cursor has advanced, and a failed
+     * projection is retried from the start of the next sweep instead of waiting for a
+     * full cursor wrap. The bounded recovery latency is one scan interval plus one sweep
+     * (and one extra cycle when the source API is temporarily unavailable).
+     */
+    @Scheduled(fixedDelayString = "${leaderboard.projection.scan-interval-ms:5000}",
+            initialDelayString = "${leaderboard.projection.scan-initial-delay-ms:1000}")
     void reconcileRecordSources() {
         if (!schedulerEnabled || sourceSync == null || !sourceSync.enabled()) {
             return;
         }
-        List<Long> remote = sourceSync.remoteIds(remoteSourceCursor, MISSING_CONTRIBUTION_BATCH);
-        List<Long> local = sourceSync.localIds(localSourceCursor, MISSING_CONTRIBUTION_BATCH);
-        remoteSourceCursor = scanCursor(remote);
-        localSourceCursor = scanCursor(local);
-        Set<Long> pending = new LinkedHashSet<>(remote);
-        pending.addAll(local);
-        for (Long id : pending) {
-            try {
-                projectRecordStatus(id, 0);
-            } catch (RuntimeException e) {
-                log.warn("记录读模型同步暂未成功，recordId={}", id, e);
+        long startedAt = System.currentTimeMillis();
+        int scanned = 0;
+        int repaired = 0;
+        int failed = 0;
+        long remoteAfter = 0L;
+        long localAfter = 0L;
+        List<Long> remotePage = List.of();
+        List<Long> localPage = List.of();
+        int remoteIndex = 0;
+        int localIndex = 0;
+        boolean remoteDone = false;
+        boolean localDone = false;
+        try {
+            while (!remoteDone || !localDone) {
+                if (!remoteDone && remoteIndex >= remotePage.size()) {
+                    remotePage = nullSafe(sourceSync.remoteIds(remoteAfter, SOURCE_RECOVERY_BATCH));
+                    remoteIndex = 0;
+                    if (remotePage.isEmpty()) {
+                        remoteDone = true;
+                    } else {
+                        remoteAfter = remotePage.getLast();
+                    }
+                }
+                if (!localDone && localIndex >= localPage.size()) {
+                    localPage = nullSafe(sourceSync.localIds(localAfter, SOURCE_RECOVERY_BATCH));
+                    localIndex = 0;
+                    if (localPage.isEmpty()) {
+                        localDone = true;
+                    } else {
+                        localAfter = localPage.getLast();
+                    }
+                }
+                Long remoteId = remoteDone ? null : remotePage.get(remoteIndex);
+                Long localId = localDone ? null : localPage.get(localIndex);
+                if (remoteId == null && localId == null) {
+                    break;
+                }
+                scanned++;
+                if (remoteId != null && (localId == null || remoteId < localId)) {
+                    remoteIndex++;
+                    if (repairSourceMismatch(remoteId)) {
+                        repaired++;
+                    } else {
+                        failed++;
+                    }
+                } else if (localId != null && (remoteId == null || localId < remoteId)) {
+                    localIndex++;
+                    if (repairSourceMismatch(localId)) {
+                        repaired++;
+                    } else {
+                        failed++;
+                    }
+                } else {
+                    // ID exists in both projections; normal events handle state changes.
+                    remoteIndex++;
+                    localIndex++;
+                }
             }
+        } catch (RuntimeException e) {
+            log.warn("权威源扫描暂未完成，下轮从起点重扫：scanned={}, repaired={}", scanned, repaired, e);
+            return;
+        }
+        if (failed > 0 || repaired > 0) {
+            log.info("权威源投影对账完成：scanned={}, repaired={}, failed={}, elapsedMs={}",
+                    scanned, repaired, failed, System.currentTimeMillis() - startedAt);
         }
     }
 
-    private long scanCursor(List<Long> ids) {
-        return ids.size() == MISSING_CONTRIBUTION_BATCH ? ids.getLast() : 0L;
+    private boolean repairSourceMismatch(Long recordId) {
+        try {
+            projectRecordStatus(recordId, 0);
+            return true;
+        } catch (RuntimeException e) {
+            log.warn("记录读模型同步暂未成功，下轮扫描重试：recordId={}", recordId, e);
+            return false;
+        }
+    }
+
+    private static List<Long> nullSafe(List<Long> ids) {
+        return ids == null ? List.of() : ids;
     }
 
     /** 补建缺失的贡献锚点，包括投影依赖不可用期间耗尽重投的消息。 */
-    @Scheduled(fixedDelayString = "${leaderboard.missing-contribution.interval-ms:60000}", initialDelay = 60000)
+    @Scheduled(fixedDelayString = "${leaderboard.missing-contribution.interval-ms:5000}",
+            initialDelayString = "${leaderboard.missing-contribution.initial-delay-ms:1000}")
     void repairMissingContributions() {
         if (!schedulerEnabled) {
             return;
         }
-        List<Long> missing = sportRecordMapper.selectMissingEligibleIds(missingContributionCursor,
-                RecordStatus.PASSED.getCode(), RecordStatus.RE_PASSED.getCode(),
-                ContributionStatus.ACTIVE.getCode(), MISSING_CONTRIBUTION_BATCH);
-        missingContributionCursor = missing.size() == MISSING_CONTRIBUTION_BATCH
-                ? missing.get(missing.size() - 1) : 0;
-        for (Long recordId : missing) {
-            try {
-                projectRecordStatus(recordId, 0);
-            } catch (RuntimeException e) {
-                log.warn("缺失贡献暂未修复，recordId={}", recordId, e);
+        long afterId = 0L;
+        int repaired = 0;
+        int failed = 0;
+        while (true) {
+            List<Long> missing = sportRecordMapper.selectMissingEligibleIds(afterId,
+                    RecordStatus.PASSED.getCode(), RecordStatus.RE_PASSED.getCode(),
+                    ContributionStatus.ACTIVE.getCode(), SOURCE_RECOVERY_BATCH);
+            if (missing == null || missing.isEmpty()) {
+                break;
             }
+            for (Long recordId : missing) {
+                if (repairSourceMismatch(recordId)) {
+                    repaired++;
+                } else {
+                    failed++;
+                }
+            }
+            if (missing.size() < SOURCE_RECOVERY_BATCH) {
+                break;
+            }
+            afterId = missing.getLast();
+            if (failed > 0) {
+                // Failed IDs stay before afterId and are rediscovered at the start of next cycle.
+                break;
+            }
+        }
+        if (failed > 0 || repaired > 0) {
+            log.info("缺失贡献补建完成：repaired={}, failed={}", repaired, failed);
         }
     }
 

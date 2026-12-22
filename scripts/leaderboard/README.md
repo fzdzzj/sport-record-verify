@@ -294,3 +294,39 @@ A 的交接见 [`work/mailbox/verification/leaderboard-rollback-path-2026-12-21/
 环境变量，不能把兼容轨变成共享库投影实例；需要给 runner/断言增加 `current`/`rollback` 角色模式
 （或给 A 的 `rollback-path.mjs` 增加按角色各自 image ID 的入口）。严格门禁仍要求两个不同且都合格的
 可追溯镜像，没有合格 N 时不得宣告混版本通过。
+
+## 投影写入死锁与消费重试耗尽恢复验收（2026-12-22）
+
+`recovery-acceptance.mjs` 在全新隔离 Compose 项目内操作，默认项目 `sports-lbrec-20261222a`、
+端口偏移 `9000`（仅清理本项目容器与卷）。脚本只接受 `LB_REC_MANIFEST` 指向的本地不可变镜像清单
+（`build-release-images.mjs` 输出），因此证据可回指 Git SHA、镜像 ID 与镜像内 JAR 摘要。
+
+```powershell
+$env:LB_REC_MANIFEST = 'work\mailbox\verification\<run>\build\image-manifest.json'
+
+# 1) 用未修复镜像（例如 a91523ff…）复现并发缺失行插入死锁并抓取 InnoDB 图
+node scripts/leaderboard/recovery-acceptance.mjs deadlock-repro
+node scripts/leaderboard/recovery-acceptance.mjs down
+
+# 2) 用修复镜像跑重试耗尽→DLQ→自动权威源扫描恢复与生命周期验收
+$env:LB_REC_SCAN_INTERVAL_MS = '1000'
+node scripts/leaderboard/recovery-acceptance.mjs accept
+node scripts/leaderboard/recovery-acceptance.mjs down
+```
+
+`deadlock-repro` 开启 `innodb_print_all_deadlocks`，写出
+`raw/mysql-innodb-deadlock-graph.txt`、`raw/mysql-general-log-conflicting-threads.json`
+与 `deadlock-repro.json`。修复后 `LeaderboardSourceMapper.currentVersion` 不再使用
+`SELECT ... FOR UPDATE`（缺失主键的间隙锁），`saveRecord` 以版本守卫保持单调覆盖；
+修复前 `LeaderboardSourceSync.refresh` 的事务在两个相邻未落库主键上互相等待插入意向锁。
+
+`accept` 的故障路径：停止 leaderboard 后提交一条真实公开 PASS 记录（出站 Outbox 变 SENT）；
+停止 record-service 并启动 leaderboard，消费者因源 API 不可用耗尽 4 次尝试进入
+`%DLQ%<project>-leaderboard-record-status-group`，此时本地 `sport_record` 与
+`leaderboard_contribution` 均无该记录。恢复 record-service 后，`reconcileRecordSources` 每轮从
+起点合并完整权威源 ID 流与本地读模型流，对缺失行重投影并补恰好一条 ACTIVE 贡献。
+配置的恢复上限为 `LB_REC_RECOVERY_DEADLINE_MS`（默认 30000 ms，从源 API 重新可达起计）；
+实现上的最坏延迟约为一次扫描间隔 + 一次全量扫描耗时（源 API 抖动时多一轮），结果 JSON 记录
+实测 `measuredRecoveryMsAfterSourceReady`。脚本随后验证私密撤榜、恢复公开、删除 tombstone、
+重复/迟到版本事件不改变已有有效贡献的 `settled_at`，以及 leaderboard 重启后
+Redis 总榜分数与 ACTIVE 贡献汇总逐分一致。
