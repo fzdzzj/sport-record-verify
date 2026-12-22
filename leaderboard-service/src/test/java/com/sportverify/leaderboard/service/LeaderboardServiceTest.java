@@ -151,6 +151,39 @@ class LeaderboardServiceTest {
     }
 
     @Test
+    void applyVerified_privatePassedRecord_reversesInsteadOfCrediting() {
+        SportRecordSnapshot current = record(RecordStatus.PASSED, "42.50");
+        current.setVisibility(2);
+        LeaderboardContribution anchor = anchor(100L, "42.50");
+        when(sportRecordMapper.selectById(1L)).thenReturn(current);
+        when(contributionMapper.selectById(1L)).thenReturn(anchor);
+        when(contributionMapper.reverseIfIneligible(1L, ContributionStatus.ACTIVE.getCode(),
+                ContributionStatus.ROLLED_BACK.getCode(), RecordStatus.PASSED.getCode(),
+                RecordStatus.RE_PASSED.getCode())).thenReturn(1);
+
+        service.applyVerified(1L);
+
+        verify(contributionMapper).reverseIfIneligible(1L, ContributionStatus.ACTIVE.getCode(),
+                ContributionStatus.ROLLED_BACK.getCode(), RecordStatus.PASSED.getCode(),
+                RecordStatus.RE_PASSED.getCode());
+        verify(contributionMapper, never()).insertIgnore(anyLong(), anyLong(), any(), anyInt());
+        verify(zSetOps).incrementScore(LeaderboardService.OVERALL_ZSET_KEY, "100", -42.5d);
+    }
+
+    @Test
+    void applyVerified_privatePassedRecordWithoutAnchor_doesNotCredit() {
+        SportRecordSnapshot current = record(RecordStatus.PASSED, "42.50");
+        current.setVisibility(2);
+        when(sportRecordMapper.selectById(1L)).thenReturn(current);
+        when(contributionMapper.selectById(1L)).thenReturn(null);
+
+        service.applyVerified(1L);
+
+        verify(contributionMapper, never()).insertIgnore(anyLong(), anyLong(), any(), anyInt());
+        verify(zSetOps, never()).incrementScore(anyString(), anyString(), anyDouble());
+    }
+
+    @Test
     void projectRecordStatus_appliesCurrentEligibilityEvenForAnOlderEvent() {
         SportRecordSnapshot current = record(RecordStatus.RE_PASSED, "42.50");
         current.setVersion(4);

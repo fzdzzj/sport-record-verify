@@ -189,7 +189,8 @@ public class LeaderboardService {
     /**
      * VERIFIED 事件入榜（规范差异「仅通过记录入榜」「事件驱动入榜」）：
      * <ol>
-     *   <li>以库内 sport_record 当前状态做「仅 pass」闸门：仅 PASSED/RE_PASSED 入榜；
+     *   <li>以库内 sport_record 当前状态做资格闸门：仅 PASSED/RE_PASSED 且 visibility=PUBLIC
+     *       且核定量程为正时入榜；不满足资格的旧 VERIFIED 事件不补分，并撤回已有 ACTIVE 贡献；
      *       事件体不携带里程，以库内记录为权威（防伪造/重放旧事件）；</li>
      *   <li>拿 {@code lock:rollback:{recordId}} 与回滚互斥；拿不到锁抛出让 MQ 重投
      *       （入榜不可丢，也不能与回滚交错）；</li>
@@ -209,16 +210,10 @@ public class LeaderboardService {
             log.warn("VERIFIED 事件对应记录不存在，跳过：recordId={}", recordId);
             return;
         }
-        if (!isPassed(record.getStatus())) {
-            // 规范差异「未通过不入榜」：SUBMITTED/VERIFYING/REJECTED/RE_CONFIRMED 一律不计
-            log.info("非 pass 记录不入榜：recordId={}, status={}", recordId, record.getStatus());
-            return;
-        }
         BigDecimal distance = record.getDistance();
-        if (distance == null || distance.signum() <= 0) {
-            log.warn("记录里程缺失或非正，跳过入榜：recordId={}, distance={}", recordId, distance);
-            return;
-        }
+        boolean eligible = isPassed(record.getStatus())
+                && Integer.valueOf(0).equals(record.getVisibility())
+                && distance != null && distance.signum() > 0;
 
         RLock lock = rollbackLock(recordId);
         boolean locked = tryLock(lock);
@@ -226,7 +221,15 @@ public class LeaderboardService {
             throw new IllegalStateException("获取回滚互斥锁超时，等待 MQ 重投：recordId=" + recordId);
         }
         try {
-            credit(recordId, record.getUserId(), distance);
+            if (eligible) {
+                credit(recordId, record.getUserId(), distance);
+            } else {
+                // 旧 VERIFIED 事件同样以当前库内资格为准：未通过、非公开或无正里程时不入榜，
+                // 并撤回此前可能已入账的 ACTIVE 贡献（幂等，无锚点/已回滚时无副作用）。
+                log.info("记录当前不具备入榜资格，撤回既有贡献：recordId={}, status={}, visibility={}, distance={}",
+                        recordId, record.getStatus(), record.getVisibility(), distance);
+                reverseContribution(recordId, true);
+            }
         } finally {
             unlock(lock, locked);
         }
