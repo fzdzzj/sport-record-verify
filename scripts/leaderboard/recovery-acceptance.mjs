@@ -9,6 +9,10 @@
  *   accept          run the fixed images through retry exhaustion/DLQ, automatic
  *                   source-scan recovery, restart, source API outage, privacy,
  *                   delete, duplicate and late events; assert Redis == ledger
+ *   lock-repro      reproduce a missed private-record rollback when the record lock
+ *                   is held through MQ retry exhaustion (pre-fix image)
+ *   lock-accept     prove the fixed image persists the lock-timeout retry, survives
+ *                   leaderboard restart, and retracts the contribution after release
  *   down            remove only this project's containers and volumes
  *
  * Inputs:
@@ -438,6 +442,99 @@ function imageFacts(manifest) {
     services: manifest.services
   };
 }
+
+async function startReadyAppStack(label) {
+  mkdirSync(path.join(EVIDENCE, 'raw'), { recursive: true });
+  const st = await bootstrapStack({
+    scanIntervalMs: Number(process.env.LB_REC_SCAN_INTERVAL_MS || 1000)
+  });
+  seedRoad();
+  log(`Starting all six application services for ${label} ...`);
+  composeInherit(['up', '-d', '--no-build', ...APPS]);
+  for (const name of APPS) await waitHealthy(name);
+  for (const name of APPS) await waitNacos(name, 120_000);
+  await waitReadiness(PORTS.leaderboard);
+  saveEvidence('stack.json', {
+    at: nowIso(), label, project: PROJECT, ports: PORTS, scanIntervalMs: st.scanIntervalMs,
+    imageFacts: st.manifest, consumerGroup: CONSUMER_GROUP
+  });
+  return st;
+}
+
+async function registerTestUser(label) {
+  const phone = '19' + String(randomInt(0, 1_000_000_000)).padStart(9, '0');
+  const password = randomBytes(18).toString('hex');
+  await until(`${label} user registered`, async () => {
+    try {
+      await call('/api/auth/register', {
+        method: 'POST', body: { phone, password, nickname: label }
+      });
+    } catch (error) {
+      if (!String(error.message).includes('手机号已注册')) throw error;
+    }
+    return true;
+  }, 120_000, 1500);
+  const userId = Number(scalar(`SELECT id FROM user_db.user WHERE phone='${phone}';`));
+  assert.ok(Number.isSafeInteger(userId) && userId > 0);
+  const login = await call('/api/auth/login', { method: 'POST', body: { phone, password } });
+  assert.ok(login.accessToken);
+  saveState({ ...state(), user: { id: userId, phone } });
+  return { userId, phone, token: login.accessToken };
+}
+
+async function submitPublicPass(token, label) {
+  const accepted = await call('/record/api/records', { method: 'POST', token, body: writable() });
+  const id = Number(accepted.recordId);
+  const detail = await untilRecordStatus(token, id, 2, 120_000);
+  const verify = await call(`/record/api/records/${id}/verify-result`, { token });
+  assert.ok(detail.status === 2 && verify.verdict === 1,
+    `${label} was not accepted as PASS: ${JSON.stringify({ id, status: detail.status, verdict: verify.verdict })}`);
+  return id;
+}
+
+function sourceState(recordId) {
+  return queryRow(`SELECT JSON_OBJECT('id', id, 'userId', user_id, 'status', status,
+    'visibility', visibility, 'version', version, 'distance', distance,
+    'verifiedDistanceKm', verified_distance_km) AS x
+    FROM record_db.sport_record WHERE id=${Number(recordId)};`);
+}
+
+function retryRows(recordId) {
+  return queryRows(`SELECT JSON_OBJECT('recordId', record_id, 'recordVersion', record_version,
+    'attempts', attempts, 'lastError', last_error,
+    'nextAttemptAt', DATE_FORMAT(next_attempt_at, '%Y-%m-%d %H:%i:%s.%f')) AS x
+    FROM leaderboard_db.leaderboard_projection_retry
+    WHERE record_id=${Number(recordId)};`);
+}
+
+function holdControlledLock(recordId, ttlMs = 600_000) {
+  const key = `lock:rollback:${Number(recordId)}`;
+  redisCli('HSET', key, 'controlled-lock-contention-test', '1');
+  redisCli('PEXPIRE', key, String(ttlMs));
+  assert.equal(Number(redisCli('EXISTS', key)), 1, `failed to hold ${key}`);
+  const pttl = Number(redisCli('PTTL', key));
+  assert.ok(pttl > 60_000, `controlled lock TTL too short: ${pttl}`);
+  return { key, ttlMs, pttlAtHold: pttl };
+}
+
+function releaseControlledLock(key) {
+  redisCli('DEL', key);
+  assert.equal(Number(redisCli('EXISTS', key)), 0, `failed to release ${key}`);
+}
+
+async function sendEventAndAwait(tag, event, expectedHits = 1) {
+  const before = serviceLogs('leaderboard-service', 3000)
+    .split(event.eventId).length - 1;
+  for (let i = 0; i < expectedHits; i += 1) {
+    const raw = docker(['exec', `${PROJECT}-rocketmq-broker`, 'sh', 'mqadmin', 'sendMessage',
+      '-n', 'rocketmq-namesrv:9876', '-t', 'record-verify-events', '-c', tag,
+      '-p', JSON.stringify(event), '-k', event.eventId]);
+    assert.ok(raw.includes('SEND_OK'), `sendMessage failed: ${raw.slice(0, 300)}`);
+  }
+  await until(`consumer processed ${expectedHits} event(s) ${event.eventId}`, async () =>
+    (serviceLogs('leaderboard-service', 3000).split(event.eventId).length - 1) >= before + expectedHits,
+  20_000, 300);
+}
 function bootstrapStack(options = {}) {
   mkdirSync(EVIDENCE, { recursive: true });
   mkdirSync(path.join(EVIDENCE, 'logs'), { recursive: true });
@@ -845,6 +942,280 @@ async function commandAccept() {
   assert.equal(result.allChecksPass, true, 'one or more acceptance checks failed');
 }
 
+async function commandLockContentionRepro() {
+  const st = await startReadyAppStack('lock-repro');
+  const { userId, token } = await registerTestUser('Lock repro runner');
+  const checks = [];
+  function check(name, ok, detail) {
+    checks.push({ name, pass: Boolean(ok), detail });
+    assert.ok(ok, `${name}: ${JSON.stringify(detail)}`);
+  }
+  log('Submitting a public PASS record and waiting for it to enter the leaderboard ...');
+  const targetId = await submitPublicPass(token, 'lock-repro-target');
+  await until('target active in ledger and Redis', async () => {
+    const row = contribution(targetId);
+    return row?.status === 0 && row.settledAt
+      && Math.abs(activeSum(userId) - overallScore(userId)) < 0.005;
+  }, 60_000, 400);
+  const before = {
+    source: sourceState(targetId),
+    snapshot: snapshot(targetId),
+    ledger: ledgerState(userId, targetId)
+  };
+  check('public PASS record is ACTIVE in ledger and Redis before contention',
+    before.source?.status === 2 && before.source?.visibility === 0
+      && before.snapshot?.status === 2 && before.snapshot?.visibility === 0
+      && before.ledger.contribution?.status === 0
+      && Math.abs(before.ledger.activeSum - before.ledger.redisScore) < 0.005,
+    before);
+
+  const held = holdControlledLock(targetId);
+  saveEvidence('lock-held.json', { at: nowIso(), targetId, userId, held, before });
+  log(`Holding ${held.key} for ${held.ttlMs}ms and making record ${targetId} private ...`);
+  await call(`/record/api/records/${targetId}/visibility?visibility=2`, { method: 'PATCH', token });
+  await until('source record becomes private with an advanced version', async () => {
+    const source = sourceState(targetId);
+    return source?.status === 2 && source.visibility === 2
+      && source.version > before.source.version;
+  }, 30_000, 300);
+  await until('visibility event exhausts MQ retries into DLQ while the lock is held', async () =>
+    dlqText().includes(`"recordId":${targetId}`), 90_000, 500);
+  const dlqRaw = dlqText();
+  writeFileSync(path.join(EVIDENCE, 'raw', 'rocketmq-dlq.txt'), dlqRaw + '\n');
+  const exhausted = {
+    at: nowIso(),
+    source: sourceState(targetId),
+    snapshot: snapshot(targetId),
+    ledger: ledgerState(userId, targetId),
+    retryRows: retryRows(targetId),
+    retryRowCount: Number(scalar(`SELECT COUNT(*) FROM leaderboard_db.leaderboard_projection_retry WHERE record_id=${targetId};`)),
+    lockExists: Number(redisCli('EXISTS', held.key)) === 1,
+    dlqContainsTarget: dlqRaw.includes(`"recordId":${targetId}`)
+  };
+  saveEvidence('lock-exhausted.json', exhausted);
+  check('MQ retries exhausted into DLQ with the controlled lock still held',
+    exhausted.dlqContainsTarget && exhausted.lockExists, exhausted);
+  check('source record is private while local snapshot is stale public',
+    exhausted.source?.status === 2 && exhausted.source?.visibility === 2
+      && exhausted.snapshot?.status === 2 && exhausted.snapshot?.visibility === 0,
+    { source: exhausted.source, snapshot: exhausted.snapshot });
+  check('stale ACTIVE contribution and Redis still include the private record',
+    exhausted.ledger.contribution?.status === 0
+      && Math.abs(exhausted.ledger.activeSum - exhausted.ledger.redisScore) < 0.005
+      && exhausted.ledger.redisScore > 0,
+    exhausted.ledger);
+  check('no durable projection retry row was registered on lock timeout',
+    exhausted.retryRows.length === 0 && exhausted.retryRowCount === 0,
+    { retryRows: exhausted.retryRows, retryRowCount: exhausted.retryRowCount });
+
+  log('Releasing nothing yet: waiting for authoritative scan and settlement cycles ...');
+  await sleep(Math.max(3 * st.scanIntervalMs, 3000));
+  const afterScan = {
+    at: nowIso(),
+    source: sourceState(targetId),
+    snapshot: snapshot(targetId),
+    ledger: ledgerState(userId, targetId),
+    retryRows: retryRows(targetId)
+  };
+  saveEvidence('lock-after-scan.json', afterScan);
+  check('authoritative scan skips both-present IDs, so the missed rollback persists',
+    afterScan.source?.visibility === 2 && afterScan.snapshot?.visibility === 0
+      && afterScan.ledger.contribution?.status === 0
+      && Math.abs(afterScan.ledger.activeSum - afterScan.ledger.redisScore) < 0.005,
+    afterScan);
+  const lbLog = serviceLogs('leaderboard-service', 5000);
+  writeFileSync(path.join(EVIDENCE, 'logs', 'leaderboard-service.log'), lbLog);
+  const lockTimeouts = (lbLog.match(/获取记录投影锁超时/g) ?? []).length;
+  check('lock timeout was thrown before the persistent-retry catch',
+    lockTimeouts > 0, { lockTimeouts });
+  const result = {
+    at: nowIso(), project: PROJECT, targetId, userId,
+    missedRollbackReproduced: checks.every(item => item.pass),
+    traceableBuild: st.manifest, held, before, exhausted, afterScan, lockTimeouts, checks
+  };
+  saveEvidence('lock-repro-result.json', result);
+  log(JSON.stringify({
+    missedRollbackReproduced: result.missedRollbackReproduced,
+    checkCount: checks.length, targetId, lockTimeouts,
+    leaderboardImageId: result.traceableBuild.leaderboardImageId,
+    final: afterScan.ledger
+  }, null, 2));
+  assert.equal(result.missedRollbackReproduced, true, 'missed rollback was not reproduced');
+}
+
+async function commandLockContentionAccept() {
+  const st = await startReadyAppStack('lock-accept');
+  const { userId, token } = await registerTestUser('Lock accept runner');
+  const checks = [];
+  function check(name, ok, detail) {
+    checks.push({ name, pass: Boolean(ok), detail });
+    assert.ok(ok, `${name}: ${JSON.stringify(detail)}`);
+  }
+  log('Submitting a public PASS record and waiting for it to enter the leaderboard ...');
+  const targetId = await submitPublicPass(token, 'lock-accept-target');
+  await until('target active in ledger and Redis', async () => {
+    const row = contribution(targetId);
+    return row?.status === 0 && row.settledAt
+      && Math.abs(activeSum(userId) - overallScore(userId)) < 0.005;
+  }, 60_000, 400);
+  const before = {
+    source: sourceState(targetId),
+    snapshot: snapshot(targetId),
+    ledger: ledgerState(userId, targetId)
+  };
+  check('public PASS record is ACTIVE in ledger and Redis before contention',
+    before.source?.status === 2 && before.source?.visibility === 0
+      && before.snapshot?.status === 2 && before.snapshot?.visibility === 0
+      && before.ledger.contribution?.status === 0
+      && Math.abs(before.ledger.activeSum - before.ledger.redisScore) < 0.005,
+    before);
+
+  const held = holdControlledLock(targetId);
+  saveEvidence('lock-held.json', { at: nowIso(), targetId, userId, held, before });
+  log(`Holding ${held.key} for ${held.ttlMs}ms and making record ${targetId} private ...`);
+  await call(`/record/api/records/${targetId}/visibility?visibility=2`, { method: 'PATCH', token });
+  await until('source record becomes private with an advanced version', async () => {
+    const source = sourceState(targetId);
+    return source?.status === 2 && source.visibility === 2
+      && source.version > before.source.version;
+  }, 30_000, 300);
+  await until('visibility event exhausts MQ retries into DLQ while the lock is held', async () =>
+    dlqText().includes(`"recordId":${targetId}`), 90_000, 500);
+  const dlqRaw = dlqText();
+  writeFileSync(path.join(EVIDENCE, 'raw', 'rocketmq-dlq.txt'), dlqRaw + '\n');
+  const exhausted = {
+    at: nowIso(),
+    source: sourceState(targetId),
+    snapshot: snapshot(targetId),
+    ledger: ledgerState(userId, targetId),
+    retryRows: retryRows(targetId),
+    lockExists: Number(redisCli('EXISTS', held.key)) === 1,
+    dlqContainsTarget: dlqRaw.includes(`"recordId":${targetId}`)
+  };
+  saveEvidence('lock-exhausted.json', exhausted);
+  check('MQ retries exhausted into DLQ with the controlled lock still held',
+    exhausted.dlqContainsTarget && exhausted.lockExists, exhausted);
+  check('lock timeout registered a durable pending retry while the snapshot is still stale public',
+    exhausted.retryRows.length === 1
+      && Number(exhausted.retryRows[0].attempts) >= 1
+      && String(exhausted.retryRows[0].lastError ?? '').includes('获取记录投影锁超时')
+      && exhausted.source?.visibility === 2 && exhausted.snapshot?.visibility === 0
+      && exhausted.ledger.contribution?.status === 0,
+    exhausted);
+  check('stale ACTIVE contribution and Redis still agree while the lock is held',
+    Math.abs(exhausted.ledger.activeSum - exhausted.ledger.redisScore) < 0.005,
+    exhausted.ledger);
+
+  const attemptsBeforeRestart = Number(exhausted.retryRows[0].attempts);
+  log('Pending retry is durable; restarting leaderboard-service while the test lock stays held ...');
+  restartService('leaderboard-service');
+  await waitHealthy('leaderboard-service');
+  await waitReadiness(PORTS.leaderboard);
+  await sleep(1500);
+  const afterRestart = {
+    at: nowIso(),
+    retryRows: retryRows(targetId),
+    snapshot: snapshot(targetId),
+    ledger: ledgerState(userId, targetId),
+    lockExists: Number(redisCli('EXISTS', held.key)) === 1
+  };
+  saveEvidence('lock-after-restart.json', afterRestart);
+  check('pending retry survives leaderboard restart before the lock is released',
+    afterRestart.lockExists && afterRestart.retryRows.length === 1
+      && Number(afterRestart.retryRows[0].attempts) >= attemptsBeforeRestart
+      && afterRestart.snapshot?.visibility === 0
+      && afterRestart.ledger.contribution?.status === 0,
+    { attemptsBeforeRestart, afterRestart });
+
+  log('Releasing the controlled lock; waiting for the durable retry worker ...');
+  const releaseAt = Date.now();
+  releaseControlledLock(held.key);
+  const deadlineMs = Number(process.env.LB_REC_LOCK_RECOVERY_DEADLINE_MS || 30_000);
+  await until('retry worker withdraws the stale ACTIVE contribution', async () => {
+    const row = contribution(targetId);
+    const snap = snapshot(targetId);
+    return snap?.visibility === 2 && row?.status === 1
+      && retryRows(targetId).length === 0
+      && Math.abs(activeSum(userId) - overallScore(userId)) < 0.005;
+  }, deadlineMs, 250);
+  const recoveryMs = Date.now() - releaseAt;
+  const recovered = {
+    at: nowIso(),
+    source: sourceState(targetId),
+    snapshot: snapshot(targetId),
+    ledger: ledgerState(userId, targetId),
+    retryRows: retryRows(targetId),
+    recoveryMs,
+    assertedRecoveryDeadlineMs: deadlineMs
+  };
+  saveEvidence('lock-recovered.json', recovered);
+  check('retry worker recovers within the declared deadline after lock release',
+    recoveryMs <= deadlineMs, { recoveryMs, deadlineMs });
+  check('existing contribution was retracted and Redis equals the ledger',
+    recovered.snapshot?.visibility === 2 && recovered.ledger.contribution?.status === 1
+      && recovered.ledger.contributionRows === 1
+      && recovered.ledger.retryRows.length === 0
+      && Math.abs(recovered.ledger.activeSum - recovered.ledger.redisScore) < 0.005
+      && Math.abs((before.ledger.redisScore - recovered.ledger.redisScore)
+        - Number(before.ledger.contribution.distance)) < 0.005,
+    { before: before.ledger, recovered: recovered.ledger });
+  const workerLog = serviceLogs('leaderboard-service', 5000);
+  check('retry worker (not the both-present-ID scan) reports recovered=1',
+    /投影重试任务处理完成：recovered=1/.test(workerLog),
+    { recoveredLogLines: (workerLog.match(/.*投影重试任务处理完成.*/g) ?? []).slice(-12) });
+
+  const privateSource = sourceState(targetId);
+  const latePass = {
+    eventId: `lock-late-pass-${randomUUID()}`, recordId: targetId, userId,
+    recordVersion: 0, status: 2,
+    occurredAt: new Date().toISOString().slice(0, 19)
+  };
+  const duplicatePass = {
+    eventId: `lock-duplicate-pass-${randomUUID()}`, recordId: targetId, userId,
+    recordVersion: privateSource.version, status: 2,
+    occurredAt: new Date().toISOString().slice(0, 19)
+  };
+  log('Replaying late and duplicate PASS events after the private rollback ...');
+  await sendEventAndAwait('RECORD_STATUS_CHANGED', latePass, 1);
+  await sendEventAndAwait('RECORD_STATUS_CHANGED', duplicatePass, 3);
+  await sleep(Math.max(2 * st.scanIntervalMs, 2000));
+  const afterPassReplay = {
+    at: nowIso(),
+    source: sourceState(targetId),
+    snapshot: snapshot(targetId),
+    ledger: ledgerState(userId, targetId),
+    retryRows: retryRows(targetId),
+    latePass,
+    duplicatePass
+  };
+  saveEvidence('lock-after-pass-replay.json', afterPassReplay);
+  check('late and duplicate PASS events do not re-add the private record',
+    afterPassReplay.snapshot?.status === 2 && afterPassReplay.snapshot?.visibility === 2
+      && afterPassReplay.ledger.contribution?.status === 1
+      && afterPassReplay.ledger.contributionRows === 1
+      && afterPassReplay.ledger.retryRows.length === 0
+      && Math.abs(afterPassReplay.ledger.activeSum - afterPassReplay.ledger.redisScore) < 0.005
+      && Math.abs(afterPassReplay.ledger.redisScore - recovered.ledger.redisScore) < 0.005,
+    afterPassReplay);
+
+  writeFileSync(path.join(EVIDENCE, 'logs', 'leaderboard-service.log'),
+    serviceLogs('leaderboard-service', 6000));
+  const result = {
+    at: nowIso(), project: PROJECT, targetId, userId,
+    allChecksPass: checks.every(item => item.pass),
+    traceableBuild: st.manifest, held, before, exhausted, afterRestart,
+    recovered, afterPassReplay, checks
+  };
+  saveEvidence('lock-acceptance-result.json', result);
+  log(JSON.stringify({
+    allChecksPass: result.allChecksPass, checkCount: checks.length,
+    targetId, recoveryMs, attemptsBeforeRestart,
+    leaderboardImageId: result.traceableBuild.leaderboardImageId,
+    final: afterPassReplay.ledger
+  }, null, 2));
+  assert.equal(result.allChecksPass, true, 'one or more lock acceptance checks failed');
+}
+
 async function commandDown() {
   if (existsSync(COMPOSE_FILE)) {
     composeInherit(['down', '-v', '--remove-orphans']);
@@ -856,10 +1227,13 @@ async function commandDown() {
 const commands = {
   'deadlock-repro': commandDeadlockRepro,
   accept: commandAccept,
+  'lock-repro': commandLockContentionRepro,
+  'lock-accept': commandLockContentionAccept,
   down: commandDown
 };
 if (COMMAND === 'help' || !commands[COMMAND]) {
-  console.log('Usage: node scripts/leaderboard/recovery-acceptance.mjs <deadlock-repro|accept|down>');
+  console.log('Usage: node scripts/leaderboard/recovery-acceptance.mjs '
+    + '<deadlock-repro|accept|lock-repro|lock-accept|down>');
   process.exit(COMMAND === 'help' ? 0 : 1);
 }
 mkdirSync(EVIDENCE, { recursive: true });

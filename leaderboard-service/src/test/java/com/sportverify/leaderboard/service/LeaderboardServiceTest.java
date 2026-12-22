@@ -583,6 +583,20 @@ class LeaderboardServiceTest {
     }
 
     @Test
+    void projectRecordStatusLockTimeoutSchedulesDurableRetry() throws InterruptedException {
+        LeaderboardRetryMapper retryMapper = mock(LeaderboardRetryMapper.class);
+        doReturn(false).when(lock).tryLock(anyLong(), anyLong(), any(TimeUnit.class));
+        service.setProjectionRetryMapper(retryMapper);
+
+        assertThrows(IllegalStateException.class, () -> service.projectRecordStatus(8L, 3));
+
+        verify(retryMapper).enqueue(eq(8L), eq(3),
+                argThat((String message) -> message.contains("获取记录投影锁超时")));
+        verify(lock, never()).unlock();
+        verifyNoInteractions(sportRecordMapper);
+    }
+
+    @Test
     void retryFailedProjectionsReplaysAndCompletesMatchingAttempt() {
         LeaderboardSourceSync sourceSync = mock(LeaderboardSourceSync.class);
         LeaderboardRetryMapper retryMapper = mock(LeaderboardRetryMapper.class);

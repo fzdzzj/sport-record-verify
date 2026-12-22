@@ -335,3 +335,39 @@ Redis 总榜分数与 ACTIVE 贡献汇总逐分一致。
 持久化一条重试任务；`retryFailedProjections` 每轮按 `leaderboard.projection.retry-interval-ms`
 （默认 1000 ms）重放到期任务，成功后按 `(record_id, attempts)` 乐观删除，避免源 API/熔断恢复期间
 消费重试耗尽导致私密、删除或其他状态变更永久丢失。
+
+### 受控记录锁竞争：锁超时也必须登记持久重试
+
+`projectRecordStatus` 的 `tryLock` 超时原先发生在 `catch (RuntimeException)` 之前，不会写入
+`leaderboard_projection_retry`；同时 `reconcileRecordSources` 为控制扫描成本会跳过远端与本地都存在的 ID，
+因此当私密事件在锁竞争下耗尽 MQ 重试后，本地快照与 ACTIVE 贡献会一直停留在公开状态。修复后锁超时也进入
+同一 `catch`，先登记持久重试任务再把异常抛给 MQ；worker 在锁释放后按任务重放并撤回已有贡献。
+
+```powershell
+# 1) 用修复前镜像（例如 b657c1e）复现：公开 PASS 入榜 → 改私密 → 受控锁竞争 → MQ 重试耗尽进 DLQ
+$env:LB_REC_PROJECT = 'sports-lbrec-lockrepro-<new>'
+$env:LB_REC_PORT_OFFSET = '9200'
+$env:LB_REC_EVIDENCE_DIR = 'work\mailbox\verification\<run>\repro-b657c1e'
+$env:LB_REC_MANIFEST = 'work\mailbox\verification\leaderboard-projection-recovery-20261222\source-build\image-manifest.json'
+$env:LB_REC_SCAN_INTERVAL_MS = '1000'
+node scripts/leaderboard/recovery-acceptance.mjs lock-repro
+node scripts/leaderboard/recovery-acceptance.mjs down
+
+# 2) 用修复后镜像验收：DLQ 后确认 retry 行已持久化 → 重启 leaderboard（锁仍持有）→ 释放测试锁
+#    → worker 撤回已有贡献 → Redis == ACTIVE 账本 → 迟到/重复 PASS 不再入榜
+$env:LB_REC_PROJECT = 'sports-lbrec-lockaccept-<new>'
+$env:LB_REC_PORT_OFFSET = '9300'
+$env:LB_REC_EVIDENCE_DIR = 'work\mailbox\verification\<run>\accept-<new-sha12>'
+$env:LB_REC_MANIFEST = 'work\mailbox\verification\<run>\source-build\image-manifest.json'
+node scripts/leaderboard/recovery-acceptance.mjs lock-accept
+node scripts/leaderboard/recovery-acceptance.mjs down
+```
+
+`lock-repro` 写出 `lock-held.json`、`lock-exhausted.json`、`lock-after-scan.json` 与
+`lock-repro-result.json`，断言公开入榜、DLQ 含目标事件、源记录已私密而本地快照仍公开、贡献仍 ACTIVE
+且 Redis 与账本一致、重试表无任务、扫描周期后漏撤榜仍存在，以及日志出现锁超时。
+`lock-accept` 写出 `lock-exhausted.json`、`lock-after-restart.json`、`lock-recovered.json`、
+`lock-after-pass-replay.json` 与 `lock-acceptance-result.json`，断言锁超时已登记
+`last_error` 含“获取记录投影锁超时”的待重试任务、重启后任务仍在、释放锁后 worker 日志出现
+`recovered=1` 且贡献转 ROLLED_BACK、Redis 等于 ACTIVE 贡献汇总、迟到与重复 PASS 事件保持私密且不重新入榜。
+两个命令都只操作 `LB_REC_PROJECT` 的容器/卷，测试锁键为 `lock:rollback:<recordId>`。

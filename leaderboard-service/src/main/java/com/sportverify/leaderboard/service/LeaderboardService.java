@@ -243,11 +243,12 @@ public class LeaderboardService {
     /** 状态事件只是唤醒投影。持有同一把记录锁后读取权威状态，旧事件也只应用当前资格。 */
     public void projectRecordStatus(long recordId, int eventVersion) {
         RLock lock = rollbackLock(recordId);
-        boolean locked = tryLock(lock);
-        if (!locked) {
-            throw new IllegalStateException("获取记录投影锁超时，recordId=" + recordId);
-        }
+        boolean locked = false;
         try {
+            locked = tryLock(lock);
+            if (!locked) {
+                throw new IllegalStateException("获取记录投影锁超时，recordId=" + recordId);
+            }
             if (sourceSync != null && sourceSync.enabled()) {
                 sourceSync.refresh(recordId, eventVersion);
             }
