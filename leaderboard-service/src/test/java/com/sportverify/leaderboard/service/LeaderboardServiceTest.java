@@ -12,6 +12,7 @@ import com.sportverify.leaderboard.entity.SportRecordSnapshot;
 import com.sportverify.leaderboard.enums.ContributionStatus;
 import com.sportverify.leaderboard.mapper.ClubDistanceContributionMapper;
 import com.sportverify.leaderboard.mapper.LeaderboardContributionMapper;
+import com.sportverify.leaderboard.mapper.LeaderboardRetryMapper;
 import com.sportverify.leaderboard.entity.LeaderboardDailySummary;
 import com.sportverify.leaderboard.mapper.LeaderboardContributionMapper.UserMileage;
 import com.sportverify.leaderboard.mapper.LeaderboardDailySummaryMapper;
@@ -564,6 +565,61 @@ class LeaderboardServiceTest {
 
         verify(sourceSync, times(2)).refresh(10L, 0);
         verify(sourceSync, times(1)).refresh(11L, 0);
+    }
+
+    @Test
+    void projectRecordStatusFailureSchedulesDurableRetry() {
+        LeaderboardSourceSync sourceSync = mock(LeaderboardSourceSync.class);
+        LeaderboardRetryMapper retryMapper = mock(LeaderboardRetryMapper.class);
+        when(sourceSync.enabled()).thenReturn(true);
+        doThrow(new RuntimeException("source unavailable")).when(sourceSync).refresh(7L, 2);
+        service.setSourceSync(sourceSync);
+        service.setProjectionRetryMapper(retryMapper);
+
+        assertThrows(RuntimeException.class, () -> service.projectRecordStatus(7L, 2));
+
+        verify(retryMapper).enqueue(eq(7L), eq(2),
+                argThat((String message) -> message.contains("source unavailable")));
+    }
+
+    @Test
+    void retryFailedProjectionsReplaysAndCompletesMatchingAttempt() {
+        LeaderboardSourceSync sourceSync = mock(LeaderboardSourceSync.class);
+        LeaderboardRetryMapper retryMapper = mock(LeaderboardRetryMapper.class);
+        LeaderboardRetryMapper.ProjectionRetryJob job = new LeaderboardRetryMapper.ProjectionRetryJob();
+        job.setRecordId(5L);
+        job.setRecordVersion(2);
+        job.setAttempts(3);
+        when(sourceSync.enabled()).thenReturn(true);
+        when(retryMapper.due(200)).thenReturn(List.of(job));
+        service.setSourceSync(sourceSync);
+        service.setProjectionRetryMapper(retryMapper);
+
+        service.retryFailedProjections();
+
+        verify(sourceSync).refresh(5L, 2);
+        verify(retryMapper).complete(5L, 3);
+        verify(retryMapper, never()).enqueue(anyLong(), anyInt(), anyString());
+    }
+
+    @Test
+    void retryFailedProjectionsFailureReschedulesWithoutDeletingRow() {
+        LeaderboardSourceSync sourceSync = mock(LeaderboardSourceSync.class);
+        LeaderboardRetryMapper retryMapper = mock(LeaderboardRetryMapper.class);
+        LeaderboardRetryMapper.ProjectionRetryJob job = new LeaderboardRetryMapper.ProjectionRetryJob();
+        job.setRecordId(6L);
+        job.setRecordVersion(1);
+        job.setAttempts(2);
+        when(sourceSync.enabled()).thenReturn(true);
+        doThrow(new RuntimeException("source still down")).when(sourceSync).refresh(6L, 1);
+        when(retryMapper.due(200)).thenReturn(List.of(job));
+        service.setSourceSync(sourceSync);
+        service.setProjectionRetryMapper(retryMapper);
+
+        service.retryFailedProjections();
+
+        verify(retryMapper).enqueue(eq(6L), eq(1), anyString());
+        verify(retryMapper, never()).complete(anyLong(), anyInt());
     }
 
     @Test

@@ -8,6 +8,7 @@ import com.sportverify.leaderboard.controller.LeaderboardController;
 import com.sportverify.leaderboard.mapper.ClubDistanceContributionMapper;
 import com.sportverify.leaderboard.mapper.LeaderboardContributionMapper;
 import com.sportverify.leaderboard.mapper.LeaderboardDailySummaryMapper;
+import com.sportverify.leaderboard.mapper.LeaderboardRetryMapper;
 import com.sportverify.leaderboard.mapper.SportRecordMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.aop.support.AopUtils;
@@ -44,7 +45,8 @@ class LeaderboardCacheInvocationTest {
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withUserConfiguration(CachingTestConfiguration.class)
             .withBean(LeaderboardSourceSync.class, () -> mock(LeaderboardSourceSync.class))
-            .withBean(SegmentEffortService.class, () -> mock(SegmentEffortService.class));
+            .withBean(SegmentEffortService.class, () -> mock(SegmentEffortService.class))
+            .withBean(LeaderboardRetryMapper.class, () -> mock(LeaderboardRetryMapper.class));
 
     @Test
     void controllerOverallQueriesSameSizeOnlyReadZSetOnceThroughSpringProxy() {

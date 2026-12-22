@@ -330,3 +330,8 @@ node scripts/leaderboard/recovery-acceptance.mjs down
 实测 `measuredRecoveryMsAfterSourceReady`。脚本随后验证私密撤榜、恢复公开、删除 tombstone、
 重复/迟到版本事件不改变已有有效贡献的 `settled_at`，以及 leaderboard 重启后
 Redis 总榜分数与 ACTIVE 贡献汇总逐分一致。
+
+`projectRecordStatus` 在源读取、投影写入或资格更新抛错时，还会在 `leaderboard_db.leaderboard_projection_retry`
+持久化一条重试任务；`retryFailedProjections` 每轮按 `leaderboard.projection.retry-interval-ms`
+（默认 1000 ms）重放到期任务，成功后按 `(record_id, attempts)` 乐观删除，避免源 API/熔断恢复期间
+消费重试耗尽导致私密、删除或其他状态变更永久丢失。

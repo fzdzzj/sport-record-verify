@@ -18,6 +18,7 @@ import com.sportverify.leaderboard.mapper.ClubDistanceContributionMapper;
 import com.sportverify.leaderboard.mapper.LeaderboardContributionMapper;
 import com.sportverify.leaderboard.mapper.LeaderboardDailySummaryMapper;
 import com.sportverify.leaderboard.mapper.LeaderboardContributionMapper.UserMileage;
+import com.sportverify.leaderboard.mapper.LeaderboardRetryMapper;
 import com.sportverify.leaderboard.mapper.SportRecordMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -159,6 +160,7 @@ public class LeaderboardService {
     private final ClubDistanceContributionMapper clubDistanceContributionMapper;
     private LeaderboardSourceSync sourceSync;
     private SegmentEffortService segmentEffortService;
+    private LeaderboardRetryMapper projectionRetryMapper;
     /**
      * MQ 消费与定时任务是可独立接管的写者能力。回退预热副本可先关闭两者，
      * 只提供独立库读面；接管时按“先 MQ 消费、再定时任务”的顺序开启。
@@ -180,6 +182,11 @@ public class LeaderboardService {
     @Autowired
     public void setSegmentEffortService(SegmentEffortService segmentEffortService) {
         this.segmentEffortService = segmentEffortService;
+    }
+
+    @Autowired
+    public void setProjectionRetryMapper(LeaderboardRetryMapper projectionRetryMapper) {
+        this.projectionRetryMapper = projectionRetryMapper;
     }
 
     // ==================== 事件驱动入榜（VERIFIED） ====================
@@ -258,9 +265,71 @@ public class LeaderboardService {
             } else {
                 reverseContribution(recordId, true);
             }
+        } catch (RuntimeException e) {
+            scheduleProjectionRetry(recordId, eventVersion, e);
+            throw e;
         } finally {
             unlock(lock, locked);
         }
+    }
+
+    /** Persist a failed projection before MQ exhausts its retries; compact errors are best-effort. */
+    private void scheduleProjectionRetry(long recordId, int eventVersion, RuntimeException failure) {
+        if (projectionRetryMapper == null) {
+            return;
+        }
+        try {
+            String message = failure.getClass().getSimpleName()
+                    + (failure.getMessage() == null ? "" : ": " + failure.getMessage());
+            if (message.length() > 255) {
+                message = message.substring(0, 255);
+            }
+            projectionRetryMapper.enqueue(recordId, Math.max(0, eventVersion), message);
+        } catch (RuntimeException retryFailure) {
+            log.warn("投影重试任务持久化失败，等待下一轮权威源扫描：recordId={}", recordId, retryFailure);
+        }
+    }
+
+    /**
+     * Re-drives projections that failed during MQ consumption or source scanning.
+     * Rows are durable in leaderboard_db, so a service/process restart keeps the
+     * work item; successful retries delete only their observed optimistic attempt.
+     */
+    @Scheduled(fixedDelayString = "${leaderboard.projection.retry-interval-ms:1000}",
+            initialDelayString = "${leaderboard.projection.retry-initial-delay-ms:1000}")
+    void retryFailedProjections() {
+        if (!schedulerEnabled || sourceSync == null || !sourceSync.enabled()
+                || projectionRetryMapper == null) {
+            return;
+        }
+        List<LeaderboardRetryMapper.ProjectionRetryJob> jobs;
+        try {
+            jobs = projectionRetryMapper.due(SOURCE_RECOVERY_BATCH);
+        } catch (RuntimeException e) {
+            log.warn("读取投影重试任务失败，下轮继续：{}", e.getMessage());
+            return;
+        }
+        if (jobs == null || jobs.isEmpty()) {
+            return;
+        }
+        int recovered = 0;
+        int failed = 0;
+        for (LeaderboardRetryMapper.ProjectionRetryJob job : jobs) {
+            if (job == null || job.getRecordId() == null) {
+                continue;
+            }
+            try {
+                projectRecordStatus(job.getRecordId(),
+                        job.getRecordVersion() == null ? 0 : job.getRecordVersion());
+                projectionRetryMapper.complete(job.getRecordId(),
+                        job.getAttempts() == null ? 0 : job.getAttempts());
+                recovered++;
+            } catch (RuntimeException e) {
+                failed++;
+                log.debug("投影重试任务暂未成功，稍后重试：recordId={}", job.getRecordId());
+            }
+        }
+        log.info("投影重试任务处理完成：recovered={}, failed={}", recovered, failed);
     }
 
     /**

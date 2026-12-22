@@ -589,10 +589,14 @@ async function commandAccept() {
   const phone = '19' + String(randomInt(0, 1_000_000_000)).padStart(9, '0');
   const password = randomBytes(18).toString('hex');
   await until('user registered', async () => {
-    const result = await call('/api/auth/register', {
-      method: 'POST', body: { phone, password, nickname: 'Recovery runner' }
-    });
-    return result;
+    try {
+      await call('/api/auth/register', {
+        method: 'POST', body: { phone, password, nickname: 'Recovery runner' }
+      });
+    } catch (error) {
+      if (!String(error.message).includes('手机号已注册')) throw error;
+    }
+    return true;
   }, 120_000, 1500);
   const userId = Number(scalar(`SELECT id FROM user_db.user WHERE phone='${phone}';`));
   assert.ok(Number.isSafeInteger(userId) && userId > 0);
@@ -797,7 +801,11 @@ async function commandAccept() {
   await waitHealthy('leaderboard-service');
   await waitReadiness(PORTS.leaderboard);
   await sleep(2 * st.scanIntervalMs + 2000);
+  await until('durable projection retry queue drained', async () =>
+    Number(scalar('SELECT COUNT(*) FROM leaderboard_db.leaderboard_projection_retry;')) === 0,
+  30_000, 500);
   const finalState = ledgerState(userId, targetId);
+  finalState.retryRows = Number(scalar('SELECT COUNT(*) FROM leaderboard_db.leaderboard_projection_retry;'));
   const finalBaseline = contribution(baselineId);
   const finalBoard = await call('/leaderboard/api/leaderboard?type=overall&size=50', { token });
   const boardEntry = finalBoard.find(entry => Number(entry.userId) === userId);
