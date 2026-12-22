@@ -1154,7 +1154,7 @@ async function commandLockContentionAccept() {
   check('existing contribution was retracted and Redis equals the ledger',
     recovered.snapshot?.visibility === 2 && recovered.ledger.contribution?.status === 1
       && recovered.ledger.contributionRows === 1
-      && recovered.ledger.retryRows.length === 0
+      && recovered.retryRows.length === 0
       && Math.abs(recovered.ledger.activeSum - recovered.ledger.redisScore) < 0.005
       && Math.abs((before.ledger.redisScore - recovered.ledger.redisScore)
         - Number(before.ledger.contribution.distance)) < 0.005,
@@ -1193,7 +1193,7 @@ async function commandLockContentionAccept() {
     afterPassReplay.snapshot?.status === 2 && afterPassReplay.snapshot?.visibility === 2
       && afterPassReplay.ledger.contribution?.status === 1
       && afterPassReplay.ledger.contributionRows === 1
-      && afterPassReplay.ledger.retryRows.length === 0
+      && afterPassReplay.retryRows.length === 0
       && Math.abs(afterPassReplay.ledger.activeSum - afterPassReplay.ledger.redisScore) < 0.005
       && Math.abs(afterPassReplay.ledger.redisScore - recovered.ledger.redisScore) < 0.005,
     afterPassReplay);
