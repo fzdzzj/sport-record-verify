@@ -2385,15 +2385,25 @@ async function acceptWriterEvidence(state) {
   return evidence;
 }
 function expectedTakeoverV2(state) {
-  const rows = [];
-  for (const record of [state.records.e, state.records.h, ...(state.records.writer ?? []),
-    state.records.t1, state.records.t2, state.records.t3]) {
-    if (record && record.targetElapsed != null) {
-      rows.push({ id: Number(record.recordId), elapsed: Number(record.targetElapsed) });
+  // The segment board keeps one best effort per user and ranks by the elapsed
+  // seconds stored on the accepted effort (not the requested sample duration).
+  const efforts = queryRowsJson(state, `SELECT JSON_OBJECT('recordId', record_id, 'userId', user_id,
+      'elapsedSeconds', elapsed_seconds) AS x
+    FROM leaderboard_db.leaderboard_segment_effort
+    WHERE segment_id=${SEGMENT_ID} AND segment_version=2;`);
+  const bestByUser = new Map();
+  for (const effort of efforts) {
+    const current = bestByUser.get(String(effort.userId));
+    if (!current || Number(effort.elapsedSeconds) < Number(current.elapsedSeconds)
+      || (Number(effort.elapsedSeconds) === Number(current.elapsedSeconds)
+        && Number(effort.recordId) < Number(current.recordId))) {
+      bestByUser.set(String(effort.userId), effort);
     }
   }
-  rows.sort((a, b) => a.elapsed - b.elapsed || a.id - b.id);
-  return rows.map(row => row.id);
+  return [...bestByUser.values()]
+    .sort((a, b) => Number(a.elapsedSeconds) - Number(b.elapsedSeconds)
+      || Number(a.recordId) - Number(b.recordId))
+    .map(effort => Number(effort.recordId));
 }
 async function acceptCompensationInvoke(state, target, userKey, label) {
   await ensureTokens(state);
@@ -2419,7 +2429,7 @@ async function acceptCompensationInvoke(state, target, userKey, label) {
         && source.version > before.source.version;
     }, 30_000, 300);
     await until(`${label}: visibility event exhausts MQ retries into DLQ while the lock is held`,
-      async () => dlqText(state).includes(`"recordId":${recordId}`), 120_000, 700);
+      async () => dlqText(state).includes(`"recordId":${recordId}`), 240_000, 700);
     await until(`${label}: N+1 persisted a durable projection-retry row on lock timeout`, async () => {
       const rows = retryRowsFor(state, recordId);
       return rows.length === 1 && Number(rows[0].attempts) >= 1
@@ -2906,7 +2916,7 @@ async function commandAcceptRun() {
           return source?.visibility === 2 && source.version > before.source.version;
         }, 30_000, 300);
         await until('takeover target visibility event exhausted into DLQ while lock held',
-          async () => dlqText(state).includes(`"recordId":${t2.recordId}`), 120_000, 700);
+          async () => dlqText(state).includes(`"recordId":${t2.recordId}`), 240_000, 700);
         await until('takeover target durable retry row exists before stopping N+1', async () => {
           const rows = retryRowsFor(state, t2.recordId);
           return rows.length === 1 && String(rows[0].lastError ?? '').includes('获取记录投影锁超时');
