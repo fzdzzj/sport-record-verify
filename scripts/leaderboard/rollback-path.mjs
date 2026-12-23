@@ -2154,6 +2154,369 @@ async function oldFormatRejection(state) {
   return verdict;
 }
 
+// ---------- mixed-version writer attribution and durable-retry acceptance ----------
+function instanceLogText(state, track) {
+  return docker(['logs', `${state.project}-leaderboard-${track}`], {
+    maxBuffer: 256 * 1024 * 1024
+  });
+}
+function countText(text, needle) { return text.split(needle).length - 1; }
+function tailMatching(text, needle, max = 30) {
+  return text.split(/\r?\n/).filter(line => line.includes(needle)).slice(-max);
+}
+function retryRowsFor(state, recordId) {
+  return queryRowsJson(state, `SELECT JSON_OBJECT('recordId', record_id, 'recordVersion', record_version,
+    'attempts', attempts, 'lastError', last_error,
+    'nextAttemptAt', DATE_FORMAT(next_attempt_at, '%Y-%m-%d %H:%i:%s.%f')) AS x
+    FROM leaderboard_db.leaderboard_projection_retry WHERE record_id=${Number(recordId)};`);
+}
+function retryRowTotal(state) {
+  return Number(scalar(state, `SELECT COUNT(*) FROM leaderboard_db.leaderboard_projection_retry;`));
+}
+function sourceStateRow(state, recordId) {
+  return queryRowJson(state, `SELECT JSON_OBJECT('id', id, 'userId', user_id, 'status', status,
+    'visibility', visibility, 'version', version, 'distance', distance,
+    'verifiedDistanceKm', verified_distance_km) AS x
+    FROM record_db.sport_record WHERE id=${Number(recordId)};`);
+}
+function projectionStateRow(state, recordId) {
+  return queryRowJson(state, `SELECT JSON_OBJECT('id', id, 'userId', user_id, 'status', status,
+    'visibility', visibility, 'version', version, 'distance', distance,
+    'verifiedDistanceKm', verified_distance_km) AS x
+    FROM leaderboard_db.sport_record WHERE id=${Number(recordId)};`);
+}
+function contributionRow(state, recordId) {
+  return queryRowJson(state, `SELECT JSON_OBJECT('recordId', record_id, 'userId', user_id,
+    'status', status, 'distance', distance, 'settledAt', DATE_FORMAT(settled_at, '%Y-%m-%d %H:%i:%s')) AS x
+    FROM leaderboard_db.leaderboard_contribution WHERE record_id=${Number(recordId)};`);
+}
+function retryTargetSnapshot(state, recordId, userKey) {
+  const user = state.users[userKey];
+  const activeSum = Number(scalar(state, `SELECT COALESCE(SUM(distance),0)
+    FROM leaderboard_db.leaderboard_contribution WHERE user_id=${Number(user.id)} AND status=0;`));
+  const redisScore = Number(redisCli(state, 'ZSCORE', 'leaderboard:overall', String(user.id)) || 0);
+  return {
+    at: new Date().toISOString(), recordId: Number(recordId), userId: Number(user.id),
+    source: sourceStateRow(state, recordId), projection: projectionStateRow(state, recordId),
+    contribution: contributionRow(state, recordId), activeSum, redisScore,
+    retryRows: retryRowsFor(state, recordId), retryTableTotal: retryRowTotal(state)
+  };
+}
+function holdAssessmentLock(state, recordId, ttlMs = 600_000) {
+  const key = `lock:rollback:${Number(recordId)}`;
+  redisCli(state, 'HSET', key, 'acceptance-controlled-lock', '1');
+  redisCli(state, 'PEXPIRE', key, String(ttlMs));
+  assert.equal(Number(redisCli(state, 'EXISTS', key)), 1, `failed to hold ${key}`);
+  const pttl = Number(redisCli(state, 'PTTL', key));
+  assert.ok(pttl > 60_000, `controlled lock TTL too short: ${pttl}`);
+  return { key, ttlMs, pttlAtHold: pttl };
+}
+function releaseAssessmentLock(state, key) {
+  redisCli(state, 'DEL', key);
+  assert.equal(Number(redisCli(state, 'EXISTS', key)), 0, `failed to release ${key}`);
+}
+function dlqText(state) {
+  try {
+    return docker(['exec', `${state.project}-rocketmq-broker`, 'sh', 'mqadmin', 'printMsg',
+      '-n', 'rocketmq-namesrv:9876',
+      '-t', `%DLQ%${state.project}-leaderboard-record-status-group`],
+      { stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 128 * 1024 * 1024 });
+  } catch (error) {
+    return String(error?.stdout ?? error?.stderr ?? error?.message ?? error);
+  }
+}
+function leaderboardRuntimeFlags(state, track) {
+  const raw = docker(['inspect', '-f', '{{json .Config.Env}}',
+    `${state.project}-leaderboard-${track}`]).trim();
+  const env = JSON.parse(raw);
+  const map = Object.fromEntries(env.map(entry => {
+    const i = entry.indexOf('='); return [entry.slice(0, i), entry.slice(i + 1)];
+  }));
+  const container = trackContainers(state).find(row => row.track === track);
+  return {
+    mqConsumerEnabled: map.LEADERBOARD_MQ_CONSUMER_ENABLED === 'true',
+    schedulerEnabled: map.LEADERBOARD_SCHEDULER_ENABLED === 'true',
+    projectionEnabled: map.LEADERBOARD_PROJECTION_ENABLED,
+    schema: map.LEADERBOARD_MYSQL_SCHEMA,
+    datasourceUrl: map.SPRING_DATASOURCE_URL,
+    consumerGroup: map.ROCKETMQ_LEADERBOARD_CONSUMER_GROUP,
+    l1Enabled: map.LEADERBOARD_CACHE_L1_ENABLED,
+    imageId: container?.imageId, startedAt: container?.startedAt
+  };
+}
+async function waitLeaderboardRuntime(state, track, expected = {}) {
+  await waitHealthy(state, `leaderboard-${track}`, 600_000);
+  await until(`${track} registered in Nacos under leaderboard-${track}`, async () => {
+    const hosts = await nacosHosts(`leaderboard-${track}`);
+    const ip = containerIp(state, `leaderboard-${track}`);
+    return hosts.some(host => host.ip === ip && Number(host.port) === 8084 && host.healthy !== false);
+  }, 120_000, 1000);
+  await until(`${track} actuator readiness UP`, async () => {
+    try {
+      const response = await fetch(`http://127.0.0.1:${directPort(track)}/actuator/health/readiness`, {
+        signal: AbortSignal.timeout(10_000)
+      });
+      if (response.status !== 200) return false;
+      return (await response.json()).status === 'UP';
+    } catch { return false; }
+  }, 180_000, 1500);
+  const flags = leaderboardRuntimeFlags(state, track);
+  if (expected.mqConsumerEnabled !== undefined) {
+    assert.equal(flags.mqConsumerEnabled, expected.mqConsumerEnabled,
+      `${track} mqConsumerEnabled=${flags.mqConsumerEnabled}, expected ${expected.mqConsumerEnabled}`);
+  }
+  if (expected.schedulerEnabled !== undefined) {
+    assert.equal(flags.schedulerEnabled, expected.schedulerEnabled,
+      `${track} schedulerEnabled=${flags.schedulerEnabled}, expected ${expected.schedulerEnabled}`);
+  }
+  return flags;
+}
+async function waitRuntimeFlags(state, track, expected) {
+  const flags = await waitLeaderboardRuntime(state, track, expected);
+  writeJson(path.join(EVIDENCE, 'writers', `${track}-runtime-${Date.now()}.json`),
+    { at: new Date().toISOString(), track, flags });
+  return flags;
+}
+async function probeSoleConsumer(state, expectedTrack, label) {
+  const other = expectedTrack === 'current' ? 'rollback' : 'current';
+  const recordId = state.records.e.recordId;
+  const source = queryRowJson(state, `SELECT JSON_OBJECT('version', version, 'status', status,
+    'userId', user_id) AS x FROM record_db.sport_record WHERE id=${Number(recordId)};`);
+  const events = [];
+  for (let qid = 0; qid < 4; qid += 1) {
+    const eventId = `accept-sole-${expectedTrack}-${qid}-${randomUUID()}`;
+    const event = { eventId, recordId, userId: source.userId, recordVersion: source.version,
+      status: source.status, occurredAt: new Date().toISOString().slice(0, 19) };
+    const raw = await sendProjectionEvent(state, 'RECORD_STATUS_CHANGED', event, qid);
+    events.push({ qid, eventId, event, raw });
+  }
+  await until(`${expectedTrack} consumed probe events from all four queues`, async () => {
+    const text = instanceLogText(state, expectedTrack);
+    return events.every(row => text.includes(row.eventId));
+  }, 120_000, 700);
+  await sleep(1200);
+  const expectedLog = instanceLogText(state, expectedTrack);
+  const otherLog = instanceLogText(state, other);
+  const verdict = {
+    at: new Date().toISOString(), label, expectedTrack, other,
+    events,
+    expectedTrackEventIds: events.filter(row => expectedLog.includes(row.eventId)).map(row => row.eventId),
+    otherTrackEventIds: events.filter(row => otherLog.includes(row.eventId)).map(row => row.eventId),
+    expectedTrackContainer: trackContainers(state).find(row => row.track === expectedTrack),
+    otherTrackContainer: trackContainers(state).find(row => row.track === other)
+  };
+  writeJson(path.join(EVIDENCE, 'writers', `${label}-sole-consumer.json`), verdict);
+  acceptCheck(events.every(row => expectedLog.includes(row.eventId)),
+    `takeover:${label}:sole-consumer-${expectedTrack}`,
+    `${expectedTrack} did not consume every probe queue while ${other} consumer was disabled`, verdict);
+  acceptCheck(events.every(row => !otherLog.includes(row.eventId)),
+    `takeover:${label}:disabled-consumer-silent`,
+    `${other} logged probes although its MQ consumer should be disabled`, verdict);
+  return verdict;
+}
+async function acceptWriterEvidence(state) {
+  await ensureTokens(state);
+  state.users.w = await ensureUser(state, 'w', 'Rollback writer W');
+  const probes = [];
+  for (let i = 0; i < 8; i += 1) {
+    const elapsed = 200 + i * 10;
+    const record = await submitSegmentRecord(state, state.users.w, elapsed, elapsed + 10);
+    await waitContributionActive(state, record.recordId);
+    await waitEffortCount(state, record.recordId, 2, 1);
+    probes.push({ ...record, elapsed });
+    state.records.writer = probes;
+    saveState(state);
+  }
+  await waitUserScoreSynced(state, state.users.w.id);
+  await waitSharedConverged(state, 'rollback-writer-probes');
+  let attribution = null;
+  await until('both replicas credited writer probes while the gateway read pointer stayed on N', async () => {
+    const texts = { current: instanceLogText(state, 'current'),
+      rollback: instanceLogText(state, 'rollback') };
+    const credited = {};
+    for (const track of TRACKS) {
+      credited[track] = probes.filter(row =>
+        texts[track].includes(`入榜成功：recordId=${row.recordId},`)).map(row => row.recordId);
+    }
+    if (credited.current.length === 0 || credited.rollback.length === 0) return false;
+    attribution = {};
+    for (const track of TRACKS) {
+      const text = texts[track];
+      attribution[track] = {
+        creditedRecordIds: credited[track],
+        creditedLines: tailMatching(text, '入榜成功：', 40)
+          .filter(line => probes.some(row => line.includes(`入榜成功：recordId=${row.recordId},`))),
+        eventHandledRecordIds: probes.filter(row =>
+          text.includes(`recordId=${row.recordId}, recordVersion=`)).map(row => row.recordId),
+        settlementLogCount: countText(text, '榜单结算完成'),
+        sourceReconcileLogCount: countText(text, '权威源投影对账完成'),
+        retryWorkerLogCount: countText(text, '投影重试任务处理完成')
+      };
+    }
+    return true;
+  }, 120_000, 2000);
+  const route = await acceptRouteProof(state, 'read-rollback-writers', 'rollback');
+  const flags = {};
+  for (const track of TRACKS) flags[track] = leaderboardRuntimeFlags(state, track);
+  const evidence = {
+    at: new Date().toISOString(), label: 'read-rollback-writers', pointer: state.pointer,
+    gatewayRoute: route, records: probes, attribution, flags,
+    retryRowTotal: retryRowTotal(state),
+    note: 'Only the Nacos leaderboard-service read pointer is on N; both N+1 (current) and N (rollback) still consume MQ and run schedulers, and both credited records into the shared ledger/Redis.'
+  };
+  writeJson(path.join(EVIDENCE, 'writers', 'read-rollback.json'), evidence);
+  acceptCheck(attribution.current.creditedRecordIds.length > 0,
+    'writers:read-rollback:current-still-credits',
+    'leaderboard-current (N+1) did not credit any writer probe while gateway was routed to N', evidence);
+  acceptCheck(attribution.rollback.creditedRecordIds.length > 0,
+    'writers:read-rollback:rollback-credits',
+    'leaderboard-rollback (N) did not credit any writer probe', evidence);
+  acceptCheck(flags.current.mqConsumerEnabled && flags.current.schedulerEnabled
+      && flags.rollback.mqConsumerEnabled && flags.rollback.schedulerEnabled,
+    'writers:read-rollback:both-consumers-and-schedulers-enabled',
+    'both replicas must keep MQ consumer and scheduler enabled during a read-entry-only rollback', flags);
+  acceptCheck(flags.current.projectionEnabled === 'true' && flags.rollback.projectionEnabled === 'true'
+      && flags.current.schema === 'leaderboard_db' && flags.rollback.schema === 'leaderboard_db'
+      && flags.current.consumerGroup === flags.rollback.consumerGroup
+      && flags.current.l1Enabled === 'false' && flags.rollback.l1Enabled === 'false',
+    'writers:read-rollback:shared-db-redis-consumer-group',
+    'both replicas must share leaderboard_db, Redis, the consumer group and keep L1 disabled', flags);
+  state.writerEvidence = { records: probes, attribution };
+  return evidence;
+}
+function expectedTakeoverV2(state) {
+  const rows = [];
+  for (const record of [state.records.e, state.records.h, ...(state.records.writer ?? []),
+    state.records.t1, state.records.t2, state.records.t3]) {
+    if (record && record.targetElapsed != null) {
+      rows.push({ id: Number(record.recordId), elapsed: Number(record.targetElapsed) });
+    }
+  }
+  rows.sort((a, b) => a.elapsed - b.elapsed || a.id - b.id);
+  return rows.map(row => row.id);
+}
+async function acceptCompensationInvoke(state, target, userKey, label) {
+  await ensureTokens(state);
+  const recordId = Number(target.recordId);
+  const before = retryTargetSnapshot(state, recordId, userKey);
+  acceptCheck(before.source?.status === 2 && before.source?.visibility === 0
+      && before.projection?.status === 2 && before.projection?.visibility === 0
+      && before.contribution?.status === 0 && before.retryRows.length === 0,
+    `compensation:${label}:public-active-before`,
+    `${label}: target is not a public ACTIVE record before contention`, before);
+  const lock = holdAssessmentLock(state, recordId);
+  const workerBefore = {
+    current: countText(instanceLogText(state, 'current'), '投影重试任务处理完成：recovered=1'),
+    rollback: countText(instanceLogText(state, 'rollback'), '投影重试任务处理完成：recovered=1')
+  };
+  let released = false;
+  try {
+    await callOk(`/record/api/records/${recordId}/visibility?visibility=2`,
+      { token: state.users[userKey].token, method: 'PATCH' });
+    await until(`${label}: source record becomes private with an advanced version`, async () => {
+      const source = sourceStateRow(state, recordId);
+      return source?.status === 2 && source.visibility === 2
+        && source.version > before.source.version;
+    }, 30_000, 300);
+    await until(`${label}: visibility event exhausts MQ retries into DLQ while the lock is held`,
+      async () => dlqText(state).includes(`"recordId":${recordId}`), 120_000, 700);
+    await until(`${label}: N+1 persisted a durable projection-retry row on lock timeout`, async () => {
+      const rows = retryRowsFor(state, recordId);
+      return rows.length === 1 && Number(rows[0].attempts) >= 1
+        && String(rows[0].lastError ?? '').includes('获取记录投影锁超时');
+    }, 30_000, 500);
+    const exhausted = retryTargetSnapshot(state, recordId, userKey);
+    await sleep(3000);
+    const stillPending = retryTargetSnapshot(state, recordId, userKey);
+    const whileHeldText = instanceLogText(state, 'current');
+    const dlqRaw = dlqText(state);
+    const heldEvidence = {
+      at: new Date().toISOString(), label, recordId, userId: Number(state.users[userKey].id),
+      lock, before, exhausted, stillPending,
+      retryWorkerLogWhileHeld: tailMatching(whileHeldText, '投影重试任务处理完成', 20),
+      lockTimeoutLogWhileHeld: tailMatching(whileHeldText, '记录投影锁超时', 20),
+      dlqContainsTarget: dlqRaw.includes(`"recordId":${recordId}`),
+      dlqExcerpt: dlqRaw.split(/\r?\n/).filter(line => line.includes(`"recordId":${recordId}`)).slice(-4)
+    };
+    writeJson(path.join(EVIDENCE, 'compensation', `${label}-lock-held.json`), heldEvidence);
+    mkdirSync(path.join(EVIDENCE, 'raw'), { recursive: true });
+    writeFileSync(path.join(EVIDENCE, 'raw', `dlq-${label}.txt`), dlqRaw + '\n');
+    acceptCheck(exhausted.source?.visibility === 2 && exhausted.projection?.visibility === 0
+        && exhausted.contribution?.status === 0 && exhausted.retryRows.length === 1
+        && Math.abs(exhausted.activeSum - exhausted.redisScore) < 1e-6,
+      `compensation:${label}:stale-while-lock-held`,
+      `${label}: expected stale public projection + ACTIVE contribution + one durable retry row while lock is held`,
+      exhausted);
+    acceptCheck(Number(stillPending.retryRows[0]?.attempts) >= Number(exhausted.retryRows[0]?.attempts)
+        && stillPending.projection?.visibility === 0 && stillPending.retryRows.length === 1,
+      `compensation:${label}:retry-row-durable-while-held`,
+      `${label}: durable retry row did not survive further lock-timeout cycles`, stillPending);
+    const releaseAt = Date.now();
+    releaseAssessmentLock(state, lock.key);
+    released = true;
+    const deadlineMs = Number(process.env.LB_ROLL_RETRY_DEADLINE_MS || 30_000);
+    await until(`${label}: N+1 retry worker recovered the stale projection after lock release`,
+      async () => {
+        const snapshot = retryTargetSnapshot(state, recordId, userKey);
+        return snapshot.projection?.visibility === 2
+          && Number(snapshot.projection.version) === Number(snapshot.source.version)
+          && snapshot.contribution?.status === 1
+          && snapshot.retryRows.length === 0
+          && Math.abs(snapshot.activeSum - snapshot.redisScore) < 1e-6;
+      }, deadlineMs, 250);
+    const recoveryMs = Date.now() - releaseAt;
+    const recovered = retryTargetSnapshot(state, recordId, userKey);
+    const currentText = instanceLogText(state, 'current');
+    const rollbackText = instanceLogText(state, 'rollback');
+    const workerAfter = {
+      current: countText(currentText, '投影重试任务处理完成：recovered=1'),
+      rollback: countText(rollbackText, '投影重试任务处理完成：recovered=1')
+    };
+    const recoveredEvidence = {
+      at: new Date().toISOString(), label, recordId, recoveryMs,
+      assertedRecoveryDeadlineMs: deadlineMs, recovered,
+      workerBefore, workerAfter,
+      retryWorkerLogAfterRelease: tailMatching(currentText, '投影重试任务处理完成', 20),
+      retryWorkerLogOnRollback: tailMatching(rollbackText, '投影重试任务处理完成', 10)
+    };
+    writeJson(path.join(EVIDENCE, 'compensation', `${label}-recovered.json`), recoveredEvidence);
+    acceptCheck(recoveryMs <= deadlineMs, `compensation:${label}:recovered-within-deadline`,
+      `${label}: retry recovery took ${recoveryMs}ms > ${deadlineMs}ms`, recoveredEvidence);
+    acceptCheck(recovered.projection?.visibility === 2
+        && Number(recovered.projection.version) === Number(recovered.source.version)
+        && recovered.contribution?.status === 1 && recovered.retryRows.length === 0
+        && Math.abs(recovered.activeSum - recovered.redisScore) < 1e-6,
+      `compensation:${label}:retry-worker-recovered-state`,
+      `${label}: retry worker did not converge snapshot/contribution/Redis`, recovered);
+    acceptCheck(workerAfter.current > workerBefore.current,
+      `compensation:${label}:retry-worker-called-on-current`,
+      `${label}: leaderboard-current did not log a recovered=1 retry worker pass after lock release`,
+      recoveredEvidence);
+    acceptCheck(workerAfter.rollback === 0,
+      `compensation:${label}:baseline-has-no-retry-worker`,
+      `${label}: N unexpectedly logged the N+1 durable-retry worker`, recoveredEvidence);
+    // Restore the target to public and confirm that the ordinary shared path converges again.
+    await callOk(`/record/api/records/${recordId}/visibility?visibility=0`,
+      { token: state.users[userKey].token, method: 'PATCH' });
+    await until(`${label}: restored target is public ACTIVE again`, async () => {
+      const snapshot = retryTargetSnapshot(state, recordId, userKey);
+      return snapshot.source?.visibility === 0 && snapshot.projection?.visibility === 0
+        && Number(snapshot.projection.version) === Number(snapshot.source.version)
+        && snapshot.contribution?.status === 0 && snapshot.retryRows.length === 0
+        && Math.abs(snapshot.activeSum - snapshot.redisScore) < 1e-6;
+    }, 120_000, 500);
+    await waitEffortCount(state, recordId, 2, 1);
+    await waitSharedConverged(state, `${label}-restored`);
+    const restored = retryTargetSnapshot(state, recordId, userKey);
+    writeJson(path.join(EVIDENCE, 'compensation', `${label}-restored.json`), restored);
+    return { held: heldEvidence, recovered: recoveredEvidence, restored };
+  } finally {
+    if (!released) {
+      try { releaseAssessmentLock(state, lock.key); } catch { /* cleanup only */ }
+    }
+  }
+}
+
 async function commandAcceptDown() {
   if (existsSync(COMPOSE_FILE)) {
     dockerInherit(['compose', '-p', PROJECT, '-f', COMPOSE_FILE, 'down', '-v', '--remove-orphans']);
@@ -2477,6 +2840,277 @@ async function commandAcceptRun() {
       return ev;
     });
     if (!afterNew.ok) throw afterNew.error;
+
+    const writerRole = await acceptPhase('rollback-writer-role', async () => {
+      return await acceptWriterEvidence(state);
+    });
+    if (!writerRole.ok) throw writerRole.error;
+
+    const compensation = await acceptPhase('compensation-lock-timeout', async () => {
+      await ensureTokens(state);
+      // Find the real lock-timeout compensation path on N+1. N stays as the gateway read
+      // target but its MQ consumer and scheduler are disabled, so only N+1 can recover.
+      setLeaderboardEnv(state, 'rollback', {
+        LEADERBOARD_MQ_CONSUMER_ENABLED: 'false', LEADERBOARD_SCHEDULER_ENABLED: 'false'
+      });
+      await composeUp(state, ['leaderboard-rollback'], { forceRecreate: true });
+      const rollbackFlags = await waitRuntimeFlags(state, 'rollback',
+        { mqConsumerEnabled: false, schedulerEnabled: false });
+      await until('N read-only replica converged after its writers were switched off', async () =>
+        compareProjection(state).length === 0 && missingActiveForPassed(state) === 0,
+      180_000, 1000);
+      await nacosPointer(state, 'rollback');
+      const sole = await probeSoleConsumer(state, 'current', 'compensation-current-sole');
+      state.users.t1 = await ensureUser(state, 't1', 'Retry target T1');
+      const t1 = await submitSegmentRecord(state, state.users.t1, 400, 410);
+      state.records.t1 = t1; saveState(state);
+      await waitContributionActive(state, t1.recordId);
+      await waitEffortCount(state, t1.recordId, 2, 1);
+      await waitUserScoreSynced(state, state.users.t1.id);
+      await waitSharedConverged(state, 'before-compensation');
+      const currentFlags = leaderboardRuntimeFlags(state, 'current');
+      acceptCheck(currentFlags.mqConsumerEnabled && currentFlags.schedulerEnabled,
+        'compensation:current-full-writer-before-invoke',
+        'leaderboard-current (N+1) must have both MQ consumer and scheduler enabled to exercise compensation',
+        currentFlags);
+      const result = await acceptCompensationInvoke(state, t1, 't1', 'target-t1');
+      writeJson(path.join(EVIDENCE, 'compensation', 'phase-summary.json'), {
+        at: new Date().toISOString(), rollbackFlags, currentFlags, sole, t1,
+        recoveryMs: result.recovered.recoveryMs
+      });
+      return result;
+    });
+    if (!compensation.ok) throw compensation.error;
+
+    const takeover = await acceptPhase('takeover-stop-new-writers', async () => {
+      await ensureTokens(state);
+      state.users.t2 = await ensureUser(state, 't2', 'Retry target T2');
+      const t2 = await submitSegmentRecord(state, state.users.t2, 410, 420);
+      state.records.t2 = t2; saveState(state);
+      await waitContributionActive(state, t2.recordId);
+      await waitEffortCount(state, t2.recordId, 2, 1);
+      await waitUserScoreSynced(state, state.users.t2.id);
+      await waitSharedConverged(state, 'before-takeover');
+      const before = retryTargetSnapshot(state, t2.recordId, 't2');
+      acceptCheck(before.source?.status === 2 && before.source?.visibility === 0
+          && before.projection?.visibility === 0 && before.contribution?.status === 0,
+        'takeover:pending-target-public-active-before',
+        'takeover pending target is not public ACTIVE before contention', before);
+      const lock = holdAssessmentLock(state, t2.recordId);
+      let released = false;
+      try {
+        await callOk(`/record/api/records/${t2.recordId}/visibility?visibility=2`,
+          { token: state.users.t2.token, method: 'PATCH' });
+        await until('takeover target source becomes private with advanced version', async () => {
+          const source = sourceStateRow(state, t2.recordId);
+          return source?.visibility === 2 && source.version > before.source.version;
+        }, 30_000, 300);
+        await until('takeover target visibility event exhausted into DLQ while lock held',
+          async () => dlqText(state).includes(`"recordId":${t2.recordId}`), 120_000, 700);
+        await until('takeover target durable retry row exists before stopping N+1', async () => {
+          const rows = retryRowsFor(state, t2.recordId);
+          return rows.length === 1 && String(rows[0].lastError ?? '').includes('获取记录投影锁超时');
+        }, 30_000, 500);
+        const pending = retryTargetSnapshot(state, t2.recordId, 't2');
+        acceptCheck(pending.retryRows.length === 1 && pending.projection?.visibility === 0
+            && pending.contribution?.status === 0,
+          'takeover:pending-retry-created-before-stop',
+          'takeover target must be stale public with an ACTIVE contribution and one durable retry row',
+          pending);
+        writeJson(path.join(EVIDENCE, 'takeover', '10-pending-before-stop.json'), {
+          at: new Date().toISOString(), pending,
+          flags: { current: leaderboardRuntimeFlags(state, 'current'),
+            rollback: leaderboardRuntimeFlags(state, 'rollback') }
+        });
+        // Now remove the N+1 MQ consumer and scheduler completely. It stays healthy as a
+        // direct-read fallback; N gets its consumer and scheduler back and owns the gateway.
+        setLeaderboardEnv(state, 'current', {
+          LEADERBOARD_MQ_CONSUMER_ENABLED: 'false', LEADERBOARD_SCHEDULER_ENABLED: 'false'
+        });
+        await composeUp(state, ['leaderboard-current'], { forceRecreate: true });
+        const currentStoppedFlags = await waitRuntimeFlags(state, 'current',
+          { mqConsumerEnabled: false, schedulerEnabled: false });
+        setLeaderboardEnv(state, 'rollback', {
+          LEADERBOARD_MQ_CONSUMER_ENABLED: 'true', LEADERBOARD_SCHEDULER_ENABLED: 'true'
+        });
+        await composeUp(state, ['leaderboard-rollback'], { forceRecreate: true });
+        const rollbackTakeoverFlags = await waitRuntimeFlags(state, 'rollback',
+          { mqConsumerEnabled: true, schedulerEnabled: true });
+        await nacosPointer(state, 'rollback');
+        const sole = await probeSoleConsumer(state, 'rollback', 'takeover-N-sole');
+        const beforeRelease = retryTargetSnapshot(state, t2.recordId, 't2');
+        acceptCheck(beforeRelease.retryRows.length === 1
+            && beforeRelease.projection?.visibility === 0
+            && beforeRelease.contribution?.status === 0,
+          'takeover:stale-state-before-lock-release',
+          'target state must still be stale while the assessment lock is held', beforeRelease);
+        writeJson(path.join(EVIDENCE, 'takeover', '20-N-sole-before-release.json'), {
+          at: new Date().toISOString(), pointer: state.pointer, lock, beforeRelease,
+          currentStoppedFlags, rollbackTakeoverFlags, sole
+        });
+        const attemptsBeforeRelease = Number(beforeRelease.retryRows[0].attempts);
+        const nSettlementBefore = countText(instanceLogText(state, 'rollback'), '榜单结算完成');
+        const releaseAt = Date.now();
+        releaseAssessmentLock(state, lock.key); released = true;
+        await until('N independently converged target state with its own scheduled writer', async () => {
+          const snapshot = retryTargetSnapshot(state, t2.recordId, 't2');
+          return snapshot.projection?.visibility === 2
+            && Number(snapshot.projection.version) === Number(snapshot.source.version)
+            && snapshot.contribution?.status === 1
+            && Math.abs(snapshot.activeSum - snapshot.redisScore) < 1e-6;
+        }, 60_000, 500);
+        const nRecoveryMs = Date.now() - releaseAt;
+        const nRecovered = retryTargetSnapshot(state, t2.recordId, 't2');
+        await waitEffortCount(state, t2.recordId, 2, 0);
+        await sleep(2500);
+        const nText = instanceLogText(state, 'rollback');
+        const aText = instanceLogText(state, 'current');
+        const orphanRows = retryRowsFor(state, t2.recordId);
+        const nSettlementAfter = countText(nText, '榜单结算完成');
+        const takeoverEvidence = {
+          at: new Date().toISOString(), target: t2, lock,
+          currentStoppedFlags, rollbackTakeoverFlags, pointer: state.pointer,
+          attemptsBeforeRelease, nRecoveryMs, nRecovered, orphanRows,
+          nSettlementBefore, nSettlementAfter,
+          nSettlementLines: tailMatching(nText, '榜单结算完成', 10),
+          nRollbackLines: tailMatching(nText, '回滚成功', 10),
+          nRetryWorkerLines: tailMatching(nText, '投影重试任务处理完成', 10),
+          aRetryWorkerLines: tailMatching(aText, '投影重试任务处理完成', 10)
+        };
+        writeJson(path.join(EVIDENCE, 'takeover', '30-N-independent-takeover.json'), takeoverEvidence);
+        acceptCheck(nRecovered.projection?.visibility === 2
+            && Number(nRecovered.projection.version) === Number(nRecovered.source.version)
+            && nRecovered.contribution?.status === 1
+            && Math.abs(nRecovered.activeSum - nRecovered.redisScore) < 1e-6,
+          'takeover:N-recovered-stale-state',
+          'baseline N did not independently converge the stale projection after N+1 writers were stopped',
+          takeoverEvidence);
+        acceptCheck(orphanRows.length === 1
+            && Number(orphanRows[0].attempts) === attemptsBeforeRelease,
+          'takeover:N-did-not-drain-retry-row',
+          'baseline N unexpectedly changed/removed the N+1 durable retry row', takeoverEvidence);
+        acceptCheck(!nText.includes('投影重试任务处理完成'),
+          'takeover:N-has-no-retry-worker',
+          'baseline N logged the N+1 durable-retry worker', takeoverEvidence);
+        acceptCheck(nSettlementAfter > nSettlementBefore,
+          'takeover:N-scheduling-was-active',
+          'baseline N did not run settlement work while N+1 writers were stopped', takeoverEvidence);
+        state.users.t3 = await ensureUser(state, 't3', 'Takeover T3');
+        const t3 = await submitSegmentRecord(state, state.users.t3, 420, 430);
+        state.records.t3 = t3; saveState(state);
+        await waitContributionActive(state, t3.recordId);
+        await waitEffortCount(state, t3.recordId, 2, 1);
+        await waitUserScoreSynced(state, state.users.t3.id);
+        await sleep(1500);
+        const nTextAfter = instanceLogText(state, 'rollback');
+        const aTextAfter = instanceLogText(state, 'current');
+        const normal = {
+          at: new Date().toISOString(), record: t3,
+          rollbackCredited: nTextAfter.includes(`入榜成功：recordId=${t3.recordId},`),
+          currentSawEventId: aTextAfter.includes(`recordId=${t3.recordId},`),
+          rollbackLines: tailMatching(nTextAfter, `入榜成功：recordId=${t3.recordId},`, 5)
+        };
+        writeJson(path.join(EVIDENCE, 'takeover', '35-N-normal-entry.json'), normal);
+        acceptCheck(normal.rollbackCredited, 'takeover:N-normal-entry-credited',
+          'baseline N did not credit a new record while N+1 consumer/scheduler were stopped', normal);
+        acceptCheck(!normal.currentSawEventId, 'takeover:N+1-consumer-disabled',
+          'leaderboard-current logged the new record although its MQ consumer should be disabled', normal);
+        state.takeover = { target: t2, takeoverRecord: t3, lockKey: lock.key,
+          nRecoveryMs, attemptsBeforeRelease, orphanRows };
+        saveState(state);
+        return takeoverEvidence;
+      } finally {
+        if (!released) {
+          try { releaseAssessmentLock(state, lock.key); } catch { /* cleanup only */ }
+        }
+      }
+    });
+    if (!takeover.ok) throw takeover.error;
+
+    const handoff = await acceptPhase('takeover-compensation-handoff', async () => {
+      await ensureTokens(state);
+      const t2 = state.records.t2;
+      const orphanBefore = retryRowsFor(state, t2.recordId);
+      acceptCheck(orphanBefore.length === 1,
+        'handoff:orphan-retry-row-still-present-before-N+1-scheduler',
+        'expected the N+1-only retry row to wait for the N+1 scheduler', orphanBefore);
+      setLeaderboardEnv(state, 'current', {
+        LEADERBOARD_MQ_CONSUMER_ENABLED: 'false', LEADERBOARD_SCHEDULER_ENABLED: 'true'
+      });
+      await composeUp(state, ['leaderboard-current'], { forceRecreate: true });
+      const currentHandoffFlags = await waitRuntimeFlags(state, 'current',
+        { mqConsumerEnabled: false, schedulerEnabled: true });
+      const startedAt = Date.now();
+      await until('N+1 scheduler retry worker drained the orphaned durable retry row', async () =>
+        retryRowsFor(state, t2.recordId).length === 0, 60_000, 500);
+      const drainMs = Date.now() - startedAt;
+      const afterDrain = retryTargetSnapshot(state, t2.recordId, 't2');
+      const aText = instanceLogText(state, 'current');
+      const workerLines = tailMatching(aText, '投影重试任务处理完成', 20);
+      acceptCheck(afterDrain.retryRows.length === 0 && afterDrain.retryTableTotal === 0
+          && afterDrain.projection?.visibility === 2 && afterDrain.contribution?.status === 1,
+        'handoff:N+1-scheduler-drained-retry-row',
+        'N+1 scheduler did not drain the durable retry row or changed shared state unexpectedly',
+        { afterDrain, workerLines });
+      acceptCheck(aText.includes('投影重试任务处理完成：recovered=1'),
+        'handoff:N+1-retry-worker-logged-recovered',
+        'N+1 scheduler did not log recovered=1 while draining the orphaned retry row', workerLines);
+      const t2Visibility = 0;
+      await callOk(`/record/api/records/${t2.recordId}/visibility?visibility=${t2Visibility}`,
+        { token: state.users.t2.token, method: 'PATCH' });
+      await until('takeover target restored public ACTIVE after compensation handoff', async () => {
+        const snapshot = retryTargetSnapshot(state, t2.recordId, 't2');
+        return snapshot.source?.visibility === 0 && snapshot.projection?.visibility === 0
+          && Number(snapshot.projection.version) === Number(snapshot.source.version)
+          && snapshot.contribution?.status === 0 && snapshot.retryRows.length === 0
+          && Math.abs(snapshot.activeSum - snapshot.redisScore) < 1e-6;
+      }, 120_000, 500);
+      await waitEffortCount(state, t2.recordId, 2, 1);
+      await waitSharedConverged(state, 'after-takeover-restored');
+      const restored = retryTargetSnapshot(state, t2.recordId, 't2');
+      const evidence = {
+        at: new Date().toISOString(), currentHandoffFlags, drainMs, afterDrain, restored,
+        workerLines,
+        orphanBeforeCount: orphanBefore.length,
+        note: 'N has no durable-retry worker; its old full authoritative scan converged the stale state, but the N+1 retry row remained until the N+1 scheduler was re-enabled.'
+      };
+      writeJson(path.join(EVIDENCE, 'takeover', '40-compensation-handoff.json'), evidence);
+      return evidence;
+    });
+    if (!handoff.ok) throw handoff.error;
+
+    const finalTakeover = await acceptPhase('final-takeover-verify', async () => {
+      await ensureTokens(state);
+      const expectedV2 = expectedTakeoverV2(state);
+      await waitSharedConverged(state, 'final-takeover');
+      const snapshot = await captureAcceptState(state, 'final-takeover');
+      const expectedPersonal = [state.users.b.id, state.users.c.id, state.users.e.id,
+        state.users.h.id, state.users.w.id, state.users.t1.id, state.users.t2.id, state.users.t3.id];
+      checkAcceptBoards(state, snapshot, 'final-takeover', {
+        v1: expectedBeforeNew.v1, v2: expectedV2, personal: expectedPersonal, newH: true
+      });
+      const route = await acceptRouteProof(state, 'final-takeover', 'rollback');
+      const flags = { current: leaderboardRuntimeFlags(state, 'current'),
+        rollback: leaderboardRuntimeFlags(state, 'rollback') };
+      acceptCheck(flags.rollback.mqConsumerEnabled && flags.rollback.schedulerEnabled,
+        'final-takeover:N-is-reading-and-writing',
+        'baseline N must own gateway reads as well as MQ and scheduler writes at final state', flags);
+      acceptCheck(!flags.current.mqConsumerEnabled && flags.current.schedulerEnabled,
+        'final-takeover:N+1-scheduler-only-retry-fallback',
+        'N+1 should remain healthy as direct-read fallback and retry worker only', flags);
+      const evidence = {
+        at: new Date().toISOString(), pointer: state.pointer, flags, route,
+        expectedV2, expectedPersonal,
+        expectedV1: expectedBeforeNew.v1,
+        retryRowTotal: retryRowTotal(state),
+        records: state.records, takeover: state.takeover
+      };
+      writeJson(path.join(EVIDENCE, 'takeover', '50-final-takeover.json'), evidence);
+      state.finalTakeover = evidence;
+      state.takeoverDone = true; saveState(state);
+      return evidence;
+    });
+    if (!finalTakeover.ok) throw finalTakeover.error;
   } catch (error) {
     fatal = error;
     if (!ACCEPT_FAILURES.some(item => item.message.includes(error.message))) {

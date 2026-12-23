@@ -371,3 +371,60 @@ node scripts/leaderboard/recovery-acceptance.mjs down
 `last_error` 含“获取记录投影锁超时”的待重试任务、重启后任务仍在、释放锁后 worker 日志出现
 `recovered=1` 且贡献转 ROLLED_BACK、Redis 等于 ACTIVE 贡献汇总、迟到与重复 PASS 事件保持私密且不重新入榜。
 两个命令都只操作 `LB_REC_PROJECT` 的容器/卷，测试锁键为 `lock:rollback:<recordId>`。
+
+## Strict N/N+1 rollback acceptance with durable retry (2026-12-23)
+
+`rollback-path.mjs accept-run` keeps the strict two-candidate flow and adds three
+real-stack phases after the post-rollback new-record/privacy phase:
+
+1. `rollback-writer-role`: with the Nacos `leaderboard-service` read pointer on N,
+   submit eight new segment records and attribute `入榜成功` log lines by `recordId`
+   to both instances. Both N and N+1 keep MQ consumer and scheduler enabled and write
+   to the shared `leaderboard_db` / Redis / consumer group.
+2. `compensation-lock-timeout`: temporarily turn off N's MQ consumer and scheduler
+   (N still serves gateway reads), hold `lock:rollback:<recordId>` in Redis, make a
+   public record private, and wait for the visibility event to exhaust MQ retries to
+   the DLQ. Assert that N+1 persists `leaderboard_projection_retry` with
+   `last_error` containing `获取记录投影锁超时`, that the local snapshot and ACTIVE
+   contribution stay stale while the lock is held, and that after lock release N+1's
+   retry worker logs `投影重试任务处理完成：recovered=1`, retracts the contribution,
+   removes the retry row, and restores Redis == ACTIVE ledger sum. N never logs the
+   N+1 retry worker.
+3. `takeover-stop-new-writers` / `takeover-compensation-handoff`: create a second
+   pending durable-retry row, then stop N+1's MQ consumer and scheduler completely
+   (it stays healthy as direct-read fallback). Re-enable N's consumer/scheduler,
+   release the lock, and record that N's old full authoritative scan converges the
+   stale snapshot/contribution/Redis by itself, while N cannot drain the N+1-only
+   `leaderboard_projection_retry` row. N also credits a new post-takeover record while
+   N+1's consumer is off. Re-enable only N+1's scheduler: its retry worker logs
+   `recovered=1` and removes the orphaned row. Restore the target public and finish
+   with the full personal/club/current-v1-v2 board assertions and a final Nacos route
+   proof.
+
+Inputs and commands (run from `D:\code\sports-leaderboard-recovery` after fixing the
+two image manifests into a new evidence directory):
+
+```powershell
+$env:LB_ROLL_PROJECT = 'sports-lbroll-rec-<new>'
+$env:LB_ROLL_PORT_OFFSET = '8000'
+$env:LB_ROLL_ACCEPT_CURRENT_MANIFEST = '<N+1>\image-manifest.json'
+$env:LB_ROLL_ACCEPT_ROLLBACK_MANIFEST = '<N>\image-manifest.json'
+$env:LB_ROLL_ACCEPT_APP_MANIFEST = '<N+1>\image-manifest.json'
+$env:LB_ROLL_ACCEPT_PLAN_DIR = '<evidence>\plan'
+node scripts/leaderboard/rollback-path.mjs accept-plan
+$env:LB_ROLL_EVIDENCE_DIR = '<evidence>\run'
+node scripts/leaderboard/rollback-path.mjs accept-run
+node scripts/leaderboard/rollback-path.mjs accept-down
+```
+
+Evidence written by these phases: `writers/read-rollback.json`,
+`writers/*-sole-consumer.json`, `compensation/*-lock-held.json`,
+`compensation/*-recovered.json`, `compensation/*-restored.json`,
+`takeover/10-pending-before-stop.json`, `takeover/20-N-sole-before-release.json`,
+`takeover/30-N-independent-takeover.json`, `takeover/35-N-normal-entry.json`,
+`takeover/40-compensation-handoff.json`, `takeover/50-final-takeover.json`, plus the
+existing `snapshots/`, `ledgers/`, `consistency/`, `routing/` and `containers/` files.
+
+The lock-wait/recovery deadline is configurable with `LB_ROLL_RETRY_DEADLINE_MS`
+(default 30000 ms). The script still only removes containers/volumes under the
+chosen `LB_ROLL_PROJECT`; `accept-down` keeps evidence.
