@@ -6,8 +6,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.SpringBootConfiguration;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureTestRestTemplate;
 import org.springframework.boot.test.context.TestConfiguration;
-import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.boot.resttestclient.TestRestTemplate;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.ComponentScan;
 import org.springframework.context.annotation.ComponentScan.Filter;
@@ -59,6 +60,7 @@ import static org.mockito.Mockito.mock;
  * 主源与既有夹具零改动（均不在本任务白名单内）；sharding.yaml 测试夹具覆盖问题已列
  * PLAN 后续项。</p>
  */
+@AutoConfigureTestRestTemplate
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         classes = {RecordProbeTest.ProbeApp.class, RecordProbeTest.ProbeStubConfig.class},
         properties = {
@@ -100,8 +102,8 @@ class RecordProbeTest {
         @Bean
         org.apache.ibatis.session.SqlSessionFactory probeSqlSessionFactory(
                 DataSource probeDataSource) throws Exception {
-            com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean factory =
-                    new com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean();
+            com.baomidou.mybatisplus.spring.MybatisSqlSessionFactoryBean factory =
+                    new com.baomidou.mybatisplus.spring.MybatisSqlSessionFactoryBean();
             factory.setDataSource(probeDataSource);
             return factory.getObject();
         }

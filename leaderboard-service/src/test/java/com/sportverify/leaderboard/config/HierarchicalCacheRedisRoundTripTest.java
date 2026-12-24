@@ -9,6 +9,7 @@ import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.connection.RedisKeyCommands;
 import org.springframework.data.redis.connection.RedisStringCommands;
+import org.springframework.data.redis.connection.SetCondition;
 import org.springframework.data.redis.core.types.Expiration;
 import org.springframework.data.redis.serializer.RedisSerializer;
 
@@ -70,13 +71,17 @@ class HierarchicalCacheRedisRoundTripTest {
         lastExpiration.set(null);
 
         StringAndKeyCommands commands = mock(StringAndKeyCommands.class);
-        when(commands.set(any(byte[].class), any(byte[].class), any(Expiration.class),
-                any(RedisStringCommands.SetOption.class))).thenAnswer(inv -> {
+        when(commands.set(any(byte[].class), any(byte[].class),
+                any(SetCondition.class), any(Expiration.class))).thenAnswer(inv -> {
             byte[] key = inv.getArgument(0);
             byte[] value = inv.getArgument(1);
             redisStore.put(new String(key, StandardCharsets.UTF_8), value);
-            lastExpiration.set(inv.getArgument(2));
+            lastExpiration.set(inv.getArgument(3));
             return true;
+        });
+        when(commands.getEx(any(byte[].class), any(Expiration.class))).thenAnswer(inv -> {
+            byte[] key = inv.getArgument(0);
+            return redisStore.get(new String(key, StandardCharsets.UTF_8));
         });
         when(commands.get(any(byte[].class))).thenAnswer(inv -> {
             byte[] key = inv.getArgument(0);

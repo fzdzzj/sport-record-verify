@@ -3,8 +3,9 @@ package com.sportverify.user.health;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureTestRestTemplate;
 import org.springframework.boot.test.context.TestConfiguration;
-import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.boot.resttestclient.TestRestTemplate;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 import org.springframework.http.ResponseEntity;
@@ -44,6 +45,7 @@ import static org.mockito.Mockito.mock;
  * mock（自动配置 {@code @ConditionalOnMissingBean} 让位，照 VerifyProbeTest.ProbeTemplateConfig
  * 范式）；既有断言与 {@code @Import} 供给 bean 零改动。</p>
  */
+@AutoConfigureTestRestTemplate
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.main.lazy-initialization=true",
         "spring.cloud.nacos.discovery.fail-fast=false"})

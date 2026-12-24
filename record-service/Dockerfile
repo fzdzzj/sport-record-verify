@@ -18,7 +18,11 @@ RUN mvn -B -pl record-service -am -DskipTests package
 # ---- 运行阶段：仅 JRE，非 root 运行 ----
 FROM eclipse-temurin:21-jre
 WORKDIR /app
-RUN groupadd -r app && useradd -r -g app app && mkdir -p /app/logs && chown app:app /app/logs
+# Nacos 3.1.1 / RocketMQ 客户端默认写 ${user.home}/logs/*；镜像内的 app 用户没有家目录，
+# 预先创建并授权，避免非 root 运行时 Logback 初始化失败。
+RUN groupadd -r app && useradd -r -g app app \
+    && mkdir -p /app/logs /home/app/logs/nacos /home/app/logs/rocketmqlogs \
+    && chown -R app:app /app/logs /home/app
 COPY --from=build /workspace/record-service/target/*.jar app.jar
 USER app
 EXPOSE 8082

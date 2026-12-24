@@ -15,10 +15,10 @@
     <name>sport-verify-gateway-service</name>
 
     <dependencies>
-        <!-- Spring Cloud Gateway（WebFlux 响应式） -->
+        <!-- Spring Cloud Gateway（WebFlux 响应式）；2025.1 线起使用拆分后的 server-webflux starter -->
         <dependency>
             <groupId>org.springframework.cloud</groupId>
-            <artifactId>spring-cloud-starter-gateway</artifactId>
+            <artifactId>spring-cloud-starter-gateway-server-webflux</artifactId>
         </dependency>
         <!-- 服务发现：经 Nacos 按服务名负载均衡（lb://） -->
         <dependency>
@@ -49,16 +49,14 @@
         <!-- Sentinel 规则动态数据源（变更 add-sentinel-dynamic-rules）：
              sentinel-datasource-nacos 从 Nacos 拉取网关流控规则 JSON，改阈值不重启即生效
              （GatewayRuleManager.register2Property 绑定）；extension 提供 Converter/DataSource SPI。
-             版本锁 1.8.6，与 SCA 2023.0.1.0 自带 sentinel-core 同版本避免匹配冲突（勿升） -->
+             版本交由 SCA 2025.1.0.0 BOM 对齐（Sentinel 1.8.9），避免与 sentinel-core 错版。 -->
         <dependency>
             <groupId>com.alibaba.csp</groupId>
             <artifactId>sentinel-datasource-nacos</artifactId>
-            <version>1.8.6</version>
         </dependency>
         <dependency>
             <groupId>com.alibaba.csp</groupId>
             <artifactId>sentinel-datasource-extension</artifactId>
-            <version>1.8.6</version>
         </dependency>
         <!-- 健康检查端点 -->
         <dependency>

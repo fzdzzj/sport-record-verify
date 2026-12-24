@@ -14,6 +14,7 @@ import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.connection.RedisKeyCommands;
 import org.springframework.data.redis.connection.RedisStringCommands;
+import org.springframework.data.redis.connection.SetCondition;
 import org.springframework.data.redis.core.types.Expiration;
 
 import java.math.BigDecimal;
@@ -132,8 +133,8 @@ class CacheConfigTest {
             assertThat(cache.get(10).get()).isEqualTo(ranked);
             assertThat(cache.get(10, List.class)).isEqualTo(ranked);
             // 写穿确实打到了 Redis 侧，而不是只落在本地 Caffeine 里自说自话
-            verify(redisStringCommands).set(any(byte[].class), any(byte[].class), any(Expiration.class),
-                    any(RedisStringCommands.SetOption.class));
+            verify(redisStringCommands).set(any(byte[].class), any(byte[].class),
+                    any(SetCondition.class), any(Expiration.class));
 
             cache.evict(10);
             assertThat(cache.get(10)).isNull();

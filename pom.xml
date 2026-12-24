@@ -37,18 +37,18 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
 
-        <!-- ===== 版本矩阵（审批版 §3.3 已定稿，勿单独升级） ===== -->
-        <spring-boot.version>3.2.4</spring-boot.version>
-        <spring-cloud.version>2023.0.1</spring-cloud.version>
-        <spring-cloud-alibaba.version>2023.0.1.0</spring-cloud-alibaba.version>
-        <mybatis-plus.version>3.5.7</mybatis-plus.version>
+        <!-- ===== 版本矩阵（CVE-2026-59313：Spring Framework 7.0.9+ 官方 OSS 修复版） ===== -->
+        <spring-boot.version>4.1.4</spring-boot.version>
+        <spring-cloud.version>2025.1.6</spring-cloud.version>
+        <spring-cloud-alibaba.version>2025.1.0.0</spring-cloud-alibaba.version>
+        <mybatis-plus.version>3.5.19</mybatis-plus.version>
         <shardingsphere.version>5.4.1</shardingsphere.version>
         <!-- PostgreSQL JDBC：mapmatch-service 的 PostGIS 路网数据源驱动（add-mapmatch-service）。
              Boot BOM 虽传递管理该构件版本，此处显式锁 42.7.x 与版本矩阵同哲学——
              驱动升级不随 Boot 版本隐式漂移 -->
-        <postgresql.version>42.7.3</postgresql.version>
-        <redisson.version>3.27.2</redisson.version>
-        <rocketmq-spring.version>2.3.1</rocketmq-spring.version>
+        <postgresql.version>42.7.15</postgresql.version>
+        <redisson.version>4.8.0</redisson.version>
+        <rocketmq-spring.version>2.3.6</rocketmq-spring.version>
         <!-- fastjson2 v1 兼容包（TASK-200 缺陷B / TASK-198 §9-D3）：rocketmq-remoting/client/common
              5.1.4 运行期硬引用 com.alibaba.fastjson.TypeReference 等类，TASK-196 exclusions
              根除传递存量后四服务生产 boot 即 NoClassDefFoundError。显式回补受控版本桥接，
@@ -57,22 +57,19 @@
              fastjson2 全量替换 fastjson，升级路线爆炸半径大列备选），fastjson2 官方当前 stable；
              scope 一律 runtime，业务代码 0 引用维持，编译期不可见 -->
         <fastjson2-compat.version>2.0.65</fastjson2-compat.version>
-        <caffeine.version>3.1.8</caffeine.version>
-        <lombok.version>1.18.30</lombok.version>
+        <caffeine.version>3.2.4</caffeine.version>
+        <lombok.version>1.18.48</lombok.version>
         <!-- JWT：jjwt 0.12.x（HS256 签发/校验，见 ADR-0007；api/impl/jackson 三段式，
              只有 jjwt-api 参与编译，impl/jackson 运行时提供实现与 JSON 序列化） -->
         <jjwt.version>0.12.6</jjwt.version>
-        <!-- Micrometer：对齐 spring-boot-dependencies 3.2.4 内置的 micrometer.version（1.12.4），
-             升级 Boot 时需同步；见 dependencyManagement 中 micrometer-registry-prometheus 的说明 -->
-        <micrometer.version>1.12.4</micrometer.version>
-        <!-- logstash-logback-encoder：logback-spring.xml JSON file appender（LogstashEncoder）依赖
-             （TASK-198 批2 结构化日志）。7.4 是 logback 1.4.x 兼容线（Boot 3.2.4 = logback 1.4.14），
-             8.x 要求 logback 1.5.x，禁升级；jackson-databind 由 Boot BOM 提供，不在此重复声明 -->
-        <logstash-logback-encoder.version>7.4</logstash-logback-encoder.version>
+        <!-- Micrometer：对齐 Spring Boot 4.1.4 BOM 的 1.17.4；见 dependencyManagement 说明 -->
+        <micrometer.version>1.17.4</micrometer.version>
+        <!-- logstash-logback-encoder 9.x 对齐 Spring Boot 4 / Logback 1.5.x；旧 7.4 仅兼容 Logback 1.4 -->
+        <logstash-logback-encoder.version>9.0</logstash-logback-encoder.version>
 
-        <!-- ===== 安全补丁 Pin 版本（TASK-196，ADR-0001 基线不变下精准 Pinning） ===== -->
-        <netty.version>4.1.137.Final</netty.version>
-        <tomcat.version>10.1.63</tomcat.version>
+        <!-- ===== 安全补丁 Pin 版本：与 Boot 4.1.4 BOM 对齐（Netty 4.2.x / Tomcat 11） ===== -->
+        <netty.version>4.2.22.Final</netty.version>
+        <tomcat.version>11.0.30</tomcat.version>
         <bouncycastle.version>1.85</bouncycastle.version>
 
         <!-- ===== 插件版本 ===== -->
@@ -90,13 +87,10 @@
 
     <dependencyManagement>
         <dependencies>
-            <!-- ===== 存量安全补丁精准 Pin（TASK-196 / harden-dep-critical-pin） =====
-                 First-Declaration-Wins 覆盖 Spring Boot / Cloud BOM 传递引入的严重漏洞构件；
-                 三 BOM 本体保持 3.2.4 / 2023.0.1 / 2023.0.1.0 零改动（ADR-0001 基线锁定）。
-                 1. netty-bom 4.1.137.Final：BOM 统一锁定，根除 CVE-2026-75595 并避免版本分裂；
-                 2. tomcat-embed-core/el/websocket 10.1.63：修复 CVE-2026-118028（影响 10.1.20–10.1.61）；
-                    10.1.62 自身受 CRITICAL CVE-2026-133325 影响，故采用 10.1.63 并让三组件同版对齐；
-                 3. bcprov-jdk18on 1.85：根除 CVE-2025-14813 与 CVE-2026-8763。 -->
+            <!-- ===== 安全补丁 Pin 与 Spring Boot 4.1.4 BOM 对齐 =====
+                 CVE-2026-59313 迁移到 Spring Framework 7.0.12（官方 OSS 修复版 7.0.9 之后），
+                 Netty/Tomcat 必须跟随 Boot 4.1.4 BOM 的 4.2.22.Final / 11.0.30，不能继续锁
+                 3.x 时代的 4.1.x / 10.1.x。其余两项补丁（BouncyCastle）保持不变。 -->
             <dependency>
                 <groupId>io.netty</groupId>
                 <artifactId>netty-bom</artifactId>
@@ -125,8 +119,8 @@
                 <version>${bouncycastle.version}</version>
             </dependency>
 
-            <!-- Spring Boot / Cloud / Alibaba 三份 BOM 按官方兼容矩阵锁定：
-                 Boot 3.2.x ↔ Cloud 2023.0.x ↔ SCA 2023.0.1.0（勿升 Boot 3.3，见 ADR-0001） -->
+            <!-- Spring Boot / Cloud / Alibaba 三份 BOM 对齐：
+                 Boot 4.1.4 ↔ Cloud 2025.1.6（2025.1.2+ 官方支持 Boot 4.1.x）↔ SCA 2025.1.0.0 -->
             <dependency>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-dependencies</artifactId>
@@ -164,7 +158,13 @@
             <!-- ===== 中间件依赖（仅骨架接入，业务随后续变更实现） ===== -->
             <dependency>
                 <groupId>com.baomidou</groupId>
-                <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
+                <artifactId>mybatis-plus-spring-boot4-starter</artifactId>
+                <version>${mybatis-plus.version}</version>
+            </dependency>
+            <!-- MyBatis-Plus 3.5.9+ 将分页 SQL 改写拆为可选模块，分页拦截器需显式引入 -->
+            <dependency>
+                <groupId>com.baomidou</groupId>
+                <artifactId>mybatis-plus-jsqlparser</artifactId>
                 <version>${mybatis-plus.version}</version>
             </dependency>
             <!-- PostgreSQL JDBC 驱动（mapmatch-service 专用）：连接 PostGIS 路网库 road_db -->
@@ -255,6 +255,25 @@
          故以父 pom 根级 <dependencies> 一处声明、全模块继承（runtime：主源/测试不直接编码它，
          仅 logback 运行时加载）；common/api 虽不使用但多一个 runtime jar 无行为影响。 -->
     <dependencies>
+        <!-- Spring Boot 4 默认使用 Jackson 3；业务代码、JJWT Jackson 与既有缓存/MQ JSON
+             仍以 com.fasterxml.jackson 2.x 编程。spring-boot-jackson2 由 Boot BOM 管理，
+             提供 Jackson 2 及 JSR-310 模块，避免为安全升级重写全部序列化代码。 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-jackson2</artifactId>
+        </dependency>
+        <!-- Boot 4 将 TestRestTemplate 从 spring-boot-test 拆到独立模块；6 个服务的探针测试共用 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-resttestclient</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Boot 4 的 TestRestTemplate 自动配置在类型推断时需要 RestTemplateBuilder（restclient 模块） -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-restclient</artifactId>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>net.logstash.logback</groupId>
             <artifactId>logstash-logback-encoder</artifactId>

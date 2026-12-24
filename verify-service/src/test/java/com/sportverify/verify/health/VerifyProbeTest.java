@@ -3,8 +3,9 @@ package com.sportverify.verify.health;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureTestRestTemplate;
 import org.springframework.boot.test.context.TestConfiguration;
-import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.boot.resttestclient.TestRestTemplate;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 import org.springframework.http.HttpStatus;
@@ -37,6 +38,7 @@ import static org.mockito.Mockito.mock;
  * readiness 为 UP——两种实况都必须绿，故 readiness 状态值不做硬断言）；readiness 组成员
  * 结构以资源文件断言（show-details=never 下 HTTP 层不暴露组件明细）。</p>
  */
+@AutoConfigureTestRestTemplate
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.main.lazy-initialization=true",
         "spring.cloud.nacos.discovery.fail-fast=false"})

@@ -5,6 +5,7 @@ import com.sportverify.common.result.ResultCode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.MethodParameter;
+import org.springframework.http.HttpInputMessage;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -62,7 +63,8 @@ class GlobalExceptionHandlerTest {
 
     @Test
     void unreadableBody_returns400() {
-        HttpMessageNotReadableException ex = new HttpMessageNotReadableException("JSON parse error: unterminated");
+        HttpMessageNotReadableException ex = new HttpMessageNotReadableException(
+                "JSON parse error: unterminated", (HttpInputMessage) null);
 
         Result<Void> result = handler.handleHttpMessageNotReadable(ex);
 

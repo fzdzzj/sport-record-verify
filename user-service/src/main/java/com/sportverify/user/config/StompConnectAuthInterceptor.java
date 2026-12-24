@@ -10,6 +10,7 @@ import org.springframework.messaging.simp.stomp.StompCommand;
 import org.springframework.messaging.simp.stomp.StompHeaderAccessor;
 import org.springframework.messaging.support.ChannelInterceptor;
 import org.springframework.messaging.support.MessageBuilder;
+import org.springframework.messaging.support.MessageHeaderAccessor;
 import org.springframework.stereotype.Component;
 
 import java.security.Principal;
@@ -46,7 +47,17 @@ public class StompConnectAuthInterceptor implements ChannelInterceptor {
      */
     @Override
     public Message<?> preSend(Message<?> message, MessageChannel channel) {
-        StompHeaderAccessor accessor = StompHeaderAccessor.wrap(message);
+        // Spring 7 的 StompSubProtocolHandler 在 CONNECT 头上注册了 userChangeCallback。
+        // 必须就地修改原 accessor；若 wrap() 后重新构造 Message，回调丢失，SessionInfo
+        // 仍以为用户为空，convertAndSendToUser 会报 No active sessions。
+        StompHeaderAccessor originalAccessor =
+                MessageHeaderAccessor.getAccessor(message, StompHeaderAccessor.class);
+        // 真实 clientInboundChannel 保留可变原 accessor（内置 immutable interceptor 模式），
+        // 单测/已冻结消息则是 immutable，此时只能 wrap 后构造新消息。
+        StompHeaderAccessor accessor = originalAccessor != null && originalAccessor.isMutable()
+                ? originalAccessor
+                : StompHeaderAccessor.wrap(message);
+        boolean existingAccessor = accessor == originalAccessor;
         if (accessor.getCommand() != StompCommand.CONNECT) {
             return message;
         }
@@ -71,6 +82,10 @@ public class StompConnectAuthInterceptor implements ChannelInterceptor {
                 return String.valueOf(userId);
             }
         });
-        return MessageBuilder.createMessage(message.getPayload(), accessor.getMessageHeaders());
+        // 真实 WebSocket 入站消息始终带原 accessor（existingAccessor=true），原样返回以触发
+        // 已注册回调；单测直接构造的 Message 没有原 accessor 时仍返回带 Principal 的新消息。
+        return existingAccessor
+                ? message
+                : MessageBuilder.createMessage(message.getPayload(), accessor.getMessageHeaders());
     }
 }

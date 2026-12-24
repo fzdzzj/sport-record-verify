@@ -25,6 +25,9 @@ spring:
       config:
         server-addr: 127.0.0.1:8848
         file-extension: yml
+        # SCA 2025.1.0.0 的 ConfigData 路径默认 namespace=public；Nacos 2.3.2 的 public ID 为空串。
+        # 显式空串兼容现有 Nacos 2.x，避免已发布配置被误判为空。
+        namespace: ""
   # 数据源：PostGIS 路网库 road_db（docker-compose 的 postgis 服务，库随容器首次初始化创建）。
   # 空间查询走 JdbcTemplate 手写 SQL（ST_DWithin + GIST 索引），不用 ORM——
   # geometry 类型与空间函数是查询主体，实体映射无收益（见 ADR-0006）

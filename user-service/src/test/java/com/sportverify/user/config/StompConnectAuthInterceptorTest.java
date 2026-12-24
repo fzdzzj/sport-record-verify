@@ -9,6 +9,7 @@ import org.springframework.messaging.simp.stomp.StompHeaderAccessor;
 import org.springframework.messaging.support.MessageBuilder;
 
 import java.security.Principal;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -58,6 +59,29 @@ class StompConnectAuthInterceptorTest {
         Principal user = outAccessor.getUser();
         assertNotNull(user, "有效 token 应建立会话身份");
         assertEquals("1001", user.getName(), "会话 Principal 应为 token 解析出的 userId");
+    }
+
+    /**
+     * Spring 7 用 StompHeaderAccessor 的 userChangeCallback 把 STOMP Principal 同步到
+     * StompSubProtocolHandler$SessionInfo。若拦截器 wrap 后新建 Message，回调不会触发，
+     * 用户目标队列会报 No active sessions。本例钉住“原 accessor 就地更新并触发回调”。
+     */
+    @Test
+    void connect_validToken_triggersExistingAccessorUserChangeCallback() {
+        JwtUtil jwtUtil = new JwtUtil(SECRET, 15, 7);
+        String token = jwtUtil.issueAccessToken(1001L, "ROLE_USER");
+        StompHeaderAccessor accessor = StompHeaderAccessor.create(StompCommand.CONNECT);
+        accessor.setNativeHeader("Authorization", "Bearer " + token);
+        AtomicReference<Principal> changedUser = new AtomicReference<>();
+        accessor.setUserChangeCallback(changedUser::set);
+        accessor.setLeaveMutable(true);
+        Message<?> in = MessageBuilder.createMessage(new byte[0], accessor.getMessageHeaders());
+
+        Message<?> out = interceptor(jwtUtil).preSend(in, null);
+
+        assertSame(in, out, "真实入站 accessor 应原地更新并原样返回，保留 userChangeCallback");
+        assertNotNull(changedUser.get(), "Spring 7 的 SessionInfo 依赖 userChangeCallback 记录 Principal");
+        assertEquals("1001", changedUser.get().getName());
     }
 
     /** 过期 token → 拒绝，抛 MessagingException */

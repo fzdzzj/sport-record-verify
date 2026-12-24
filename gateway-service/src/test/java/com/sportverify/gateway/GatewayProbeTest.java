@@ -3,7 +3,8 @@ package com.sportverify.gateway;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureTestRestTemplate;
+import org.springframework.boot.resttestclient.TestRestTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 
@@ -26,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <strong>禁断言 db/redis UP</strong>（CI 无中间件）；readiness 组成员结构以资源文件断言
  * （show-details=never 下 HTTP 层不暴露组件明细，组结构以 yml 配置字面量为准）。</p>
  */
+@AutoConfigureTestRestTemplate
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.main.lazy-initialization=true",
         // 测试环境无 Nacos：注册失败降级为日志（SCA failFast 默认 true 会终止启动），

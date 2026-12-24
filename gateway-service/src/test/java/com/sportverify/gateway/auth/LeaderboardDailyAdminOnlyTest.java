@@ -8,6 +8,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
 import javax.crypto.SecretKey;
@@ -16,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -86,10 +88,14 @@ class LeaderboardDailyAdminOnlyTest {
                 .signWith(key, Jwts.SIG.HS256).compact();
     }
 
-    private MockServerWebExchange run(AuthGlobalFilter filter, String role) {
+    private MockServerWebExchange run(AuthGlobalFilter filter, String role,
+                                      AtomicReference<ServerWebExchange> captured) {
         MockServerWebExchange exchange = MockServerWebExchange.from(MockServerHttpRequest.get(DAILY_PATH)
                 .header("Authorization", "Bearer " + token(7L, role)));
-        filter.filter(exchange, e -> Mono.empty()).block();
+        filter.filter(exchange, e -> {
+            captured.set(e);
+            return Mono.empty();
+        }).block();
         return exchange;
     }
 
@@ -111,15 +117,17 @@ class LeaderboardDailyAdminOnlyTest {
     @Test
     void normalUserGets403OnDailyReportWithDeployedConfig() throws IOException {
         AuthGlobalFilter filter = filterWith(adminPaths(), whitelist());
-        assertEquals(HttpStatus.FORBIDDEN, run(filter, "USER").getResponse().getStatusCode(),
+        assertEquals(HttpStatus.FORBIDDEN,
+                run(filter, "USER", new AtomicReference<>()).getResponse().getStatusCode(),
                 "普通用户能读到全平台某日里程排行＝数据越权");
     }
 
     @Test
     void adminPassesDailyReportWithDeployedConfig() throws IOException {
         AuthGlobalFilter filter = filterWith(adminPaths(), whitelist());
-        MockServerWebExchange exchange = run(filter, "ADMIN");
+        AtomicReference<ServerWebExchange> captured = new AtomicReference<>();
+        MockServerWebExchange exchange = run(filter, "ADMIN", captured);
         assertNull(exchange.getResponse().getStatusCode(), "ADMIN 应放行（网关不写终态）");
-        assertNotNull(exchange.getRequest().getHeaders().getFirst(AuthGlobalFilter.HEADER_ROLE));
+        assertNotNull(captured.get().getRequest().getHeaders().getFirst(AuthGlobalFilter.HEADER_ROLE));
     }
 }
