@@ -4,6 +4,9 @@ server:
 spring:
   application:
     name: verify-service
+  # Boot 4 / Jackson 3 改为默认属性名字典序；恢复 Jackson 2 默认，保证切流响应字节兼容。
+  jackson:
+    use-jackson2-defaults: true
   config:
     import: optional:nacos:verify-service.yml
   cloud:

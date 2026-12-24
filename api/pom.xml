@@ -31,8 +31,8 @@
              HttpClient5FeignConfiguration 探测 feign.hc5.ApacheHttp5Client（本模块），classpath 出现后
              Feign Client 由每请求新建 TCP 切换为池化 ApacheHttp5Client；坐标为 feign-hc5（原 findings
              表述 feign-httpclient5 经实证修正——探测类不在该坐标）。版本由 spring-cloud-dependencies
-             2023.0.1 → feign-bom 13.2.1 管理，与既有 feign-core 13.2.1 同源；底层 httpclient5 5.2.3 /
-             httpcore5 5.2.4 由 Boot 3.2.4 BOM 仲裁，无需也禁止在父 pom 重复声明 -->
+             2025.1.6 → feign-bom 管理，与 feign-core 同源；底层 HttpClient5 版本由 Boot 4.1.4 BOM
+             仲裁，无需也禁止在父 pom 重复声明 -->
         <dependency>
             <groupId>io.github.openfeign</groupId>
             <artifactId>feign-hc5</artifactId>

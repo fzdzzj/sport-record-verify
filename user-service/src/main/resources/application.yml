@@ -4,6 +4,9 @@ server:
 spring:
   application:
     name: user-service
+  # Boot 4 / Jackson 3 改为默认属性名字典序；恢复 Jackson 2 默认，保证切流响应字节兼容。
+  jackson:
+    use-jackson2-defaults: true
   # 从 Nacos 配置中心拉取同名配置（optional：Nacos 不可用时启动不失败）
   config:
     import: optional:nacos:user-service.yml

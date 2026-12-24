@@ -32,7 +32,7 @@
         </dependency>
         <!-- 通知实时推送（TASK-185 add-notification-ws-push）：WebSocket+STOMP 长连接。
              spring-boot-starter-websocket 由父 pom import 的 spring-boot-dependencies BOM 管理版本
-             （与 starter-web 同源 Boot 3.2.4，版本树零冲突）；@EnableWebSocketMessageBroker +
+             （与 starter-web 同源 Boot 4.1.4，版本树零冲突）；@EnableWebSocketMessageBroker +
              SimpleBroker 承担 /ws-notifications 端点与 /user 用户目标队列 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -86,7 +86,7 @@
         <!-- 消息：RocketMQ（TASK-182 add-notification-center）——判定事件通知消费者
              NotificationEventConsumer 订阅 RecordVerifyEvents.TOPIC 的 VERIFIED/REJECTED Tag，
              独立消费组 notification-consumer-group；编程式 DefaultMQPushConsumer 规避
-             rocketmq-spring 2.3.1 监听容器不兼容点（版本由 root dependencyManagement 既有锁定） -->
+             rocketmq-spring 监听容器不兼容点（版本由 root dependencyManagement 锁定 2.3.6） -->
         <dependency>
             <groupId>org.apache.rocketmq</groupId>
             <artifactId>rocketmq-spring-boot-starter</artifactId>

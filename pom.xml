@@ -7,7 +7,7 @@
 
     <!-- 父工程：运动记录真实性校验系统
          职责：
-         1. 集中锁定版本矩阵（审批版 §3.3，Java21/Boot3.2.4/Cloud2023.0.1/SCA2023.0.1.0）
+         1. 集中锁定版本矩阵（Java 21 / Boot 4.1.4 / Cloud 2025.1.6 / SCA 2025.1.0.0）
          2. 声明 8 个子模块（common/api/gateway/user/record/verify/leaderboard/mapmatch）
          3. 统一编译参数（release 21、UTF-8、-parameters）与 JDK 版本强校验 -->
     <groupId>com.sportverify</groupId>
@@ -231,7 +231,7 @@
                  spring-boot-dependencies——Boot BOM 对该构件的版本经其内部 import 的
                  micrometer-bom 传递；同 POM 内自声明的无版本条目会覆盖 import 展开的
                  条目（Maven 实测 effective-pom 无版本），子模块随之报 version missing。
-                 故对齐 Boot 3.2.4 的 micrometer.version 显式锁 1.12.4，与 actuator 自带的
+                 故对齐 Boot 4.1.4 的 micrometer.version 显式锁 1.17.4，与 actuator 自带的
                  micrometer-core 同源不漂移；升级 Boot 版本时同步更新 ${micrometer.version}。 -->
             <dependency>
                 <groupId>io.micrometer</groupId>
