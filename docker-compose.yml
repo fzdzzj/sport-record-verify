@@ -2,7 +2,7 @@
 # 运动记录真实性校验系统 · 中间件与监控栈一键编排
 # 用法：docker compose up -d     （首次会拉取镜像，稍候）
 #       docker compose down      （停止并移除容器，数据卷保留）
-# 编排内容：Nacos 2.3.2 / MySQL 8（user_db·record_db·verify_db 三库）/ Redis 7 / RocketMQ 5
+# 编排内容：Nacos 3.1.1 / MySQL 8（user_db·record_db·verify_db 三库）/ Redis 7 / RocketMQ 5
 #           + PostGIS 16（road_db 路网空间库，mapmatch-service 路网匹配）
 #           + Prometheus 2.51（抓取与告警）/ Grafana 10.4（面板，provisioning 预置）
 # 说明：MySQL 采用单实例三库（逻辑独立），如需物理隔离拆成三个 service 即可（见 ADR-0001）；
@@ -16,20 +16,25 @@ name: sport-verify
 services:
   # ---------- 注册中心 / 配置中心 ----------
   nacos:
-    image: nacos/nacos-server:v2.3.2
+    image: nacos/nacos-server:v3.1.1
     container_name: sport-verify-nacos
     environment:
       # 单机模式，内嵌 Derby 存储（开发环境够用）
       - MODE=standalone
       # 关闭鉴权，本地开发直连
       - NACOS_AUTH_ENABLE=false
+      # Nacos 3.x 启动脚本即使关闭鉴权也要求提供 token/identity（本地开发占位值，不用于鉴权）
+      - NACOS_AUTH_TOKEN=${NACOS_AUTH_TOKEN:-c3BvcnRzLWN2ZS0yMDI2LTU5MzEzLWxvY2FsLWRldi1uYWNvcy10b2tlbg==}
+      - NACOS_AUTH_IDENTITY_KEY=${NACOS_AUTH_IDENTITY_KEY:-sports-cve-local}
+      - NACOS_AUTH_IDENTITY_VALUE=${NACOS_AUTH_IDENTITY_VALUE:-sports-cve-local-identity}
       - JVM_XMS=256m
       - JVM_XMX=512m
     ports:
-      - "127.0.0.1:8848:8848"   # 控制台与 HTTP 接口
-      - "127.0.0.1:9848:9848"   # gRPC 端口（Nacos 2.x 客户端必需）
+      - "127.0.0.1:8848:8848"   # 主 HTTP 接口（Open API / 客户端）
+      - "127.0.0.1:9848:9848"   # gRPC 端口（Nacos 客户端必需）
+      - "127.0.0.1:${NACOS_CONSOLE_PORT:-18080}:8080"   # Nacos 3 控制台（避开本机 8080 网关端口）
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://127.0.0.1:8848/nacos/v1/console/health/readiness"]
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/v3/console/health/readiness"]
       interval: 10s
       timeout: 5s
       retries: 12

@@ -30,7 +30,7 @@ const SOURCE_PATHS = [
   'docker-compose.yml', 'docker-compose.services.yml', 'docker-compose.perf.yml',
   'rocketmq', '.dockerignore', '.gitignore', '.github'
 ];
-const INFRA = ['mysql:8.0', 'redis:7.2-alpine', 'nacos/nacos-server:v2.3.2', 'apache/rocketmq:5.2.0', 'postgis/postgis:16-3.4'];
+const INFRA = ['mysql:8.0', 'redis:7.2-alpine', 'nacos/nacos-server:v3.1.1', 'apache/rocketmq:5.2.0', 'postgis/postgis:16-3.4'];
 
 const args = process.argv.slice(2);
 function arg(name, fallback = undefined) {

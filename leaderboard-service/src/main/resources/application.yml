@@ -27,8 +27,8 @@ spring:
       config:
         server-addr: 127.0.0.1:8848
         file-extension: yml
-        # SCA 2025.1.0.0 的 ConfigData 路径默认 namespace=public；Nacos 2.3.2 的 public ID 为空串。
-        # 显式空串兼容现有 Nacos 2.x，避免已发布配置被误判为空。
+        # SCA 2025.1.0.0 / Nacos Client 3.1.1 配合 Nacos Server 3.1.1；显式空串在 Nacos 3.x
+        # 等价于 public namespaceId，确保 spring.config.import 读取已发布配置。
         namespace: ""
     # Feign 熔断（add-resilience-hardening）：UserApi 好友榜/昵称；读路径可软降级
     openfeign:

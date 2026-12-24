@@ -22,7 +22,7 @@
                            RocketMQ 事件发布                    Redis ZSet/RocketMQ 消费     OSM 路网+最近边投影
                                                               (事件驱动入榜/回滚+定时结算)   (匹配接口 /match)
         Feign 契约：verify→record 拉轨迹 ｜ verify→mapmatch R5 路网匹配(熔断降级) ｜ record→verify 拉结果 ｜ leaderboard→user 补昵称
-        Nacos 2.3.2（注册中心 + 配置中心）｜ Redis 7 ｜ RocketMQ 5 ｜ PostGIS 16（OSM 路网空间库）
+        Nacos 3.1.1（注册中心 + 配置中心）｜ Redis 7 ｜ RocketMQ 5 ｜ PostGIS 16（OSM 路网空间库）
 ```
 
 **模块结构**（父工程 `sport-verify-parent` 集中锁定版本矩阵，子模块一律不写版本号）：
@@ -417,10 +417,10 @@ bash scripts/perf/run-perf.sh quality base && bash scripts/perf/run-perf.sh load
 
 ## 关键决策（详见 [ADR-0001](docs/adr/0001-版本矩阵与技术选型.md) / [ADR-0002 压测与优化实录](docs/adr/0002-压测与优化实录.md) / [ADR-0003 监控选型](docs/adr/0003-监控选型.md) / [ADR-0004 规则灰度发布](docs/adr/0004-规则灰度发布.md) / [ADR-0005 服务划分](docs/adr/0005-服务划分.md) / [ADR-0006 空间匹配](docs/adr/0006-空间匹配.md)）
 
-- 版本矩阵锁定：**Java 21 + Boot 3.2.4 + Cloud 2023.0.1 + SCA 2023.0.1.0**（不升 Boot 3.3，SCA 2023 分支不兼容）。
-- Nacos 2.3.2 同时承担注册中心与配置中心（`spring.config.import: optional:nacos:*`，Nacos 不可用不阻塞启动）。
+- 版本矩阵锁定：**Java 21 + Boot 4.1.4 + Cloud 2025.1.6 + SCA 2025.1.0.0**（CVE-2026-59313 修复线）。
+- Nacos 3.1.1 同时承担注册中心与配置中心（`spring.config.import: optional:nacos:*`，Nacos 不可用不阻塞启动）。
 - MySQL 单实例三库（user_db/record_db/verify_db）逻辑隔离；ShardingSphere 按 user_id%16 分片 track_point。
-- RocketMQ 5.2 + `rocketmq-spring-boot-starter 2.3.1` 独立集成；broker 配 `brokerIP1=127.0.0.1` 使宿主机服务可直连。
+- RocketMQ 5.2 + `rocketmq-spring-boot-starter 2.3.6` 独立集成；broker 配 `brokerIP1=127.0.0.1` 使宿主机服务可直连。
 - 服务间熔断 Resilience4j（Feign 降级转人工）、入口限流 Sentinel（网关 5k QPS 基线）——限流管流量、熔断管依赖。
 - 规则灰度：版本快照落库（灰度期隔离 Nacos 竞态）+ `userId%100` 采样（同用户恒定同分支）+ Redis 广播失效缓存（秒级回滚，TTL 兜底）；全量乐观迁移保证至多一个 ACTIVE（[ADR-0004](docs/adr/0004-规则灰度发布.md)）。
 - 服务划分 4→5：榜单读热/事件沉淀独立为 leaderboard-service（数据热点隔离、读写分离、独立降级面），贡献表复用 record_db，对记录域只读防双写（[ADR-0005](docs/adr/0005-服务划分.md)）。
