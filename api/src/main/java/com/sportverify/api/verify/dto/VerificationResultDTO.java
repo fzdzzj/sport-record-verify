@@ -25,6 +25,12 @@ public class VerificationResultDTO implements Serializable {
     /** 综合得分（0-100） */
     private Integer score;
 
+    /** 稳定业务原因码（BusinessReason 枚举名；历史未回填判定可能为空） */
+    private String businessReasonCode;
+
+    /** 业务原因中文展示名（由 businessReasonCode 派生） */
+    private String businessReasonLabel;
+
     /** 命中规则证据明细（JSON 字符串） */
     private String ruleHits;
 

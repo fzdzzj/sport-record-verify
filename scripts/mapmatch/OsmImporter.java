@@ -33,7 +33,7 @@ public class OsmImporter {
     /** 缺省导入目标表名（E17-②：第二个命令行参数可覆盖为影子表，见脚本内部常量） */
     private static final String DEFAULT_TARGET_TABLE = "road_edge";
 
-    /** OSM highway 标签 → 道路等级（1=高速/快速 2=主干 3=次干 4=支路/居住 5=步行/骑行） */
+    /** OSM highway 标签 → 道路等级（1=高速/快速 2=主干 3=次干 4=支路/居住 5=步行/骑行/林间道） */
     private static final Map<String, Integer> ROAD_LEVEL = Map.ofEntries(
             Map.entry("motorway", 1), Map.entry("motorway_link", 1),
             Map.entry("trunk", 1), Map.entry("trunk_link", 1),
@@ -43,7 +43,7 @@ public class OsmImporter {
             Map.entry("unclassified", 4), Map.entry("residential", 4),
             Map.entry("living_street", 4), Map.entry("service", 4), Map.entry("road", 4),
             Map.entry("pedestrian", 5), Map.entry("footway", 5),
-            Map.entry("cycleway", 5), Map.entry("path", 5));
+            Map.entry("cycleway", 5), Map.entry("path", 5), Map.entry("track", 5));
 
     /** 每个 INSERT 语句容纳的 way 行数（多值 INSERT 减少 psql 往返，几百行一批够快） */
     private static final int BATCH_SIZE = 400;

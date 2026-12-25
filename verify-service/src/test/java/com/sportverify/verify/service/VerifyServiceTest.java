@@ -14,6 +14,7 @@ import com.sportverify.api.record.dto.SportRecordDTO;
 import com.sportverify.api.record.dto.StatusCallbackDTO;
 import com.sportverify.api.record.dto.TrackPointDTO;
 import com.sportverify.api.verify.AppealStatus;
+import com.sportverify.api.verify.BusinessReason;
 import com.sportverify.api.verify.Verdict;
 import com.sportverify.api.verify.dto.AppealCreateDTO;
 import com.sportverify.api.verify.dto.AppealDTO;
@@ -131,6 +132,7 @@ class VerifyServiceTest {
                 .thenReturn(new RuleVersionService.Selection("test-version", new VerifyProperties()));
         when(verifyEngine.verify(any(), any(), any()))
                 .thenReturn(VerdictResult.builder().verdict(Verdict.PASSED).score(70)
+                        .businessReason(BusinessReason.NONE)
                         .verifiedDistanceKm(new BigDecimal("1.23"))
                         .preprocess(new PreprocessResult()).hits(List.of()).build());
         when(recordApi.statusCallback(anyLong(), any(StatusCallbackDTO.class)))
@@ -159,6 +161,8 @@ class VerifyServiceTest {
         ArgumentCaptor<VerificationResult> savedResult = ArgumentCaptor.forClass(VerificationResult.class);
         verify(verificationResultMapper).finalizeVerifying(savedResult.capture());
         assertEquals(new BigDecimal("1.23"), savedResult.getValue().getVerifiedDistanceKm());
+        assertEquals("NONE", savedResult.getValue().getBusinessReasonCode());
+        assertTrue(savedResult.getValue().getRuleHits().contains("\"businessReasonCode\":\"NONE\""));
         VerifyEventOutbox row = captureOutboxRow();
         assertEquals("PENDING", row.getStatus());
         assertEquals(RecordVerifyEvents.TOPIC, row.getTopic());
@@ -536,6 +540,58 @@ class VerifyServiceTest {
 
         assertEquals(1L, dto.getRecordId());
         assertEquals(Verdict.VERIFYING.getCode(), dto.getVerdict());
+        assertNull(dto.getBusinessReasonCode());
+        assertNull(dto.getBusinessReasonLabel());
+    }
+
+    @Test
+    void getVerificationResult_returnsStoredBusinessReason() {
+        VerificationResult row = new VerificationResult();
+        row.setRecordId(2L);
+        row.setVerdict(Verdict.PASSED.getCode());
+        row.setBusinessReasonCode("MAP_COVERAGE_INSUFFICIENT");
+        when(verificationResultMapper.selectById(2L)).thenReturn(row);
+
+        com.sportverify.api.verify.dto.VerificationResultDTO dto =
+                service.getVerificationResult(2L);
+
+        assertEquals("MAP_COVERAGE_INSUFFICIENT", dto.getBusinessReasonCode());
+        assertEquals("地图覆盖不足", dto.getBusinessReasonLabel());
+    }
+
+    @Test
+    void getVerificationResult_legacyRow_derivesBusinessReasonFromEvidence() {
+        VerificationResult row = new VerificationResult();
+        row.setRecordId(3L);
+        row.setVerdict(Verdict.PASSED.getCode());
+        row.setRuleHits("{\"verdict\":\"PASSED\",\"hits\":[],\"ruleOutcomes\":{"
+                + "\"R1_SPEED\":\"NO_HIT\",\"R2_ACCEL\":\"NO_HIT\",\"R3_STAY\":\"NO_HIT\","
+                + "\"R4_DISTANCE\":\"NO_HIT\",\"R5_OFFROAD\":\"SKIPPED_NO_NEARBY_ROADS\"}}");
+        when(verificationResultMapper.selectById(3L)).thenReturn(row);
+
+        com.sportverify.api.verify.dto.VerificationResultDTO dto =
+                service.getVerificationResult(3L);
+
+        assertEquals("MAP_COVERAGE_INSUFFICIENT", dto.getBusinessReasonCode());
+        assertEquals("地图覆盖不足", dto.getBusinessReasonLabel());
+    }
+
+    @Test
+    void getVerificationResult_legacyR2Row_derivesTrackQuality() {
+        VerificationResult row = new VerificationResult();
+        row.setRecordId(4L);
+        row.setVerdict(Verdict.REJECTED.getCode());
+        row.setRuleHits("{\"verdict\":\"REJECTED\",\"hits\":[{\"rule\":\"R2_ACCEL\","
+                + "\"level\":\"SOFT\",\"detail\":\"accel spikes 3 times\"}],\"ruleOutcomes\":{"
+                + "\"R1_SPEED\":\"NO_HIT\",\"R2_ACCEL\":\"HIT\",\"R3_STAY\":\"NO_HIT\","
+                + "\"R4_DISTANCE\":\"NO_HIT\",\"R5_OFFROAD\":\"NO_HIT\"}}");
+        when(verificationResultMapper.selectById(4L)).thenReturn(row);
+
+        com.sportverify.api.verify.dto.VerificationResultDTO dto =
+                service.getVerificationResult(4L);
+
+        assertEquals("TRACK_QUALITY_INSUFFICIENT", dto.getBusinessReasonCode());
+        assertEquals("轨迹质量不足", dto.getBusinessReasonLabel());
     }
 
     // ==================== 待审申诉队列（B15；TASK-261 R3 LIMIT 收口） ====================

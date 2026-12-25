@@ -1,6 +1,7 @@
 package com.sportverify.verify.algorithm.model;
 
 import com.sportverify.api.verify.Verdict;
+import com.sportverify.api.verify.BusinessReason;
 import lombok.Builder;
 import lombok.Data;
 
@@ -26,6 +27,8 @@ public class VerdictResult {
 
     /** 综合得分（0-100） */
     private int score;
+    /** 稳定业务原因（不改变判定策略，仅解释反馈）。 */
+    private BusinessReason businessReason;
     /** 初判核定里程（公里），历史判定可能缺失。 */
     private BigDecimal verifiedDistanceKm;
     private Integer verifiedDurationSeconds;

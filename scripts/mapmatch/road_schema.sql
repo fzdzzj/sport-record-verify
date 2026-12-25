@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS road_edge (
 -- 无索引则每次匹配对全表两两求距，索引后按 R-Tree 包围盒剪枝，单点查询毫秒级
 CREATE INDEX IF NOT EXISTS idx_road_edge_geom ON road_edge USING GIST (geom);
 
-COMMENT ON COLUMN road_edge.road_level   IS '道路等级：1=高速/快速 2=主干 3=次干 4=支路/居住 5=步行/骑行';
+COMMENT ON COLUMN road_edge.road_level   IS '道路等级：1=高速/快速 2=主干 3=次干 4=支路/居住 5=步行/骑行/林间道';
 COMMENT ON COLUMN road_edge.geom         IS '道路折线 LINESTRING(WGS84)，匹配时 ST_DWithin 走 GIST 索引预筛候选边';
 
 -- ============================================================

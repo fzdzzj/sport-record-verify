@@ -33,6 +33,9 @@ public class VerificationResult {
 
     private BigDecimal validCoverageRatio;
 
+    /** 稳定业务原因码（初判时写入；历史行可为空，由证据 JSON 兜底解析） */
+    private String businessReasonCode;
+
     /** 证据 JSON（verdict/score/hits[rule+level+detail]/preprocess，规范「证据 JSON 完整」） */
     private String ruleHits;
 
