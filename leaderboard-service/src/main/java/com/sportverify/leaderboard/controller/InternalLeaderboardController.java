@@ -1,8 +1,10 @@
 package com.sportverify.leaderboard.controller;
 
 import com.sportverify.api.leaderboard.LeaderboardApi;
+import com.sportverify.api.leaderboard.dto.LeaderboardContributionDTO;
 import com.sportverify.api.record.dto.LeaderboardDTO;
 import com.sportverify.common.result.Result;
+import com.sportverify.leaderboard.entity.LeaderboardContribution;
 import com.sportverify.leaderboard.service.LeaderboardService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -46,5 +48,21 @@ public class InternalLeaderboardController {
     public Result<Void> rollbackContribution(@PathVariable("recordId") Long recordId) {
         leaderboardService.rollbackOnRejected(recordId);
         return Result.success();
+    }
+
+    /** 单条记录贡献账本：无贡献行时 data=null；由记录服务结合记录资格解释状态。 */
+    @GetMapping("/leaderboard/contributions/{recordId}")
+    public Result<LeaderboardContributionDTO> getContribution(@PathVariable("recordId") Long recordId) {
+        LeaderboardContribution row = leaderboardService.getContribution(recordId);
+        if (row == null) {
+            return Result.success(null);
+        }
+        LeaderboardContributionDTO dto = new LeaderboardContributionDTO();
+        dto.setRecordId(row.getRecordId());
+        dto.setUserId(row.getUserId());
+        dto.setDistance(row.getDistance());
+        dto.setStatus(row.getStatus());
+        dto.setSettledAt(row.getSettledAt());
+        return Result.success(dto);
     }
 }

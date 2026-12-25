@@ -508,6 +508,15 @@ public class LeaderboardService {
         }
     }
 
+    /**
+     * 按记录读取权威贡献账本原始行（不存在返回 null）。
+     * 只读、不触碰 Redis，也不推断资格；调用方（record-service）结合记录当前状态与可见性
+     * 给出“待计入/已计入/不符合/已撤回”的用户视图。
+     */
+    public LeaderboardContribution getContribution(Long recordId) {
+        return recordId == null ? null : contributionMapper.selectById(recordId);
+    }
+
     private void reverseContribution(Long recordId, boolean checkEligibility) {
         LeaderboardContribution anchor = contributionMapper.selectById(recordId);
         if (anchor == null) {

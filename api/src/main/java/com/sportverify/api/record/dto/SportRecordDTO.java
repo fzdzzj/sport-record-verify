@@ -1,6 +1,8 @@
 package com.sportverify.api.record.dto;
 
 import lombok.Data;
+import com.sportverify.api.verify.dto.AppealDTO;
+import com.sportverify.api.verify.dto.VerificationResultDTO;
 
 import java.io.Serializable;
 import java.math.BigDecimal;
@@ -61,4 +63,16 @@ public class SportRecordDTO implements Serializable {
 
     /** 创建时间 */
     private LocalDateTime createdAt;
+
+    // 以下三组仅在本人记录详情（GET /record/api/records/{id}）中组装；
+    // 内部 getRecord 状态回调和提交响应保持为空，避免无谓的跨服务调用。
+
+    /** 运动判定与面向当事人的原因。 */
+    private VerificationResultDTO verificationResult;
+
+    /** 仅记录所有者可见的申诉/终判历史；不包含管理员账号。 */
+    private AppealDTO appeal;
+
+    /** 榜单贡献状态（与运动判定分开呈现）。 */
+    private LeaderboardContributionViewDTO leaderboardContribution;
 }

@@ -24,6 +24,9 @@ public class VerificationResult {
     /** 判定：0 VERIFYING，1 PASSED，2 REJECTED（Verdict.code） */
     private Integer verdict;
 
+    /** 初判结论；终审改判后仍保留，用于区分“初判原因”和当前生效结论。 */
+    private Integer initialVerdict;
+
     /** 综合得分（0-100）：50 + 20×HARD + 10×SOFT */
     private Integer score;
     /** 初判核定里程（公里），历史判定可能缺失。 */

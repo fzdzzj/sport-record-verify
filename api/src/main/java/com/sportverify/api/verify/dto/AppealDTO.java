@@ -34,9 +34,12 @@ public class AppealDTO implements Serializable {
     /** 复核操作人 */
     private String operator;
 
-    /** 复核结论（详细） */
+    /** 终判理由（将向记录所有者公开；管理员可不填，但页面会提示补充）。 */
     private String recheckResult;
 
     /** 创建时间 */
     private LocalDateTime createdAt;
+
+    /** 终判时间；待审单为空。 */
+    private LocalDateTime reviewedAt;
 }

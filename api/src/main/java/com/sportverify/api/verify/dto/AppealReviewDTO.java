@@ -31,7 +31,7 @@ public class AppealReviewDTO implements Serializable {
     @NotNull(message = "终判结论 pass 不能为空")
     private Boolean pass;
 
-    /** 复核结论（详细，可选，上限 500） */
+    /** 终判理由（将向记录所有者展示，可选，上限 500；管理端页面会要求填写以便当事人看到依据） */
     @Size(max = 500, message = "复核结论长度不能超过 500")
     private String recheckResult;
 }

@@ -17,7 +17,7 @@ public interface AppealMapper extends BaseMapper<Appeal> {
      * 管理员终判（乐观锁：仅 PENDING 可流转，影响 0 行时调用方重读已生效结论）。
      */
     @Update("UPDATE appeal SET status = #{toStatus}, operator = #{operator}, " +
-            "recheck_result = #{recheckResult} " +
+            "recheck_result = #{recheckResult}, reviewed_at = NOW() " +
             "WHERE id = #{id} AND status = #{fromStatus}")
     int updateStatus(@Param("id") Long id,
                      @Param("fromStatus") Integer fromStatus,

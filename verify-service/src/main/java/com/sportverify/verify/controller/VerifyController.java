@@ -1,6 +1,7 @@
 package com.sportverify.verify.controller;
 
 import com.sportverify.api.verify.dto.AppealDTO;
+import com.sportverify.api.verify.dto.AppealCaseDTO;
 import com.sportverify.api.verify.dto.AppealReviewDTO;
 import com.sportverify.common.result.Result;
 import com.sportverify.verify.entity.VerifyEventOutbox;
@@ -61,6 +62,15 @@ public class VerifyController {
     @PostMapping("/{id}/review")
     public Result<AppealDTO> review(@PathVariable("id") Long id, @Valid @RequestBody AppealReviewDTO dto) {
         return Result.success(verifyService.reviewAppeal(id, dto));
+    }
+
+    /**
+     * 管理员案件详情：待审列表点击案件后一次拿到初判证据、申诉理由与记录摘要，
+     * 同一屏完成终判，无需再手工输入 recordId 查询。
+     */
+    @GetMapping("/{id}")
+    public Result<AppealCaseDTO> caseDetail(@PathVariable("id") Long id) {
+        return Result.success(verifyService.getAppealCase(id));
     }
 
     /**

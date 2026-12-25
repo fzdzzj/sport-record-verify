@@ -13,6 +13,7 @@ USE verify_db;
 CREATE TABLE IF NOT EXISTS `verification_result` (
     `record_id`  BIGINT       NOT NULL COMMENT '记录ID',
     `verdict`    TINYINT      NOT NULL COMMENT '判定：0 VERIFYING，1 PASSED，2 REJECTED',
+    `initial_verdict` TINYINT  DEFAULT NULL COMMENT '初判结论（终判改判后仍保留）',
     `score`      INT          DEFAULT NULL COMMENT '综合得分（0-100）',
     `verified_distance_km` DECIMAL(8, 2) DEFAULT NULL COMMENT '初判核定里程（公里），NULL 表示历史未核定',
     `verified_duration_seconds` INT DEFAULT NULL COMMENT '有效轨迹核定时长（秒）',
@@ -33,6 +34,7 @@ CREATE TABLE IF NOT EXISTS `appeal` (
     `operator`      VARCHAR(50)  DEFAULT NULL COMMENT '复核操作人',
     `recheck_result` TEXT        DEFAULT NULL COMMENT '复核结论（详细）',
     `created_at`    DATETIME     DEFAULT NULL COMMENT '创建时间',
+    `reviewed_at`   DATETIME     DEFAULT NULL COMMENT '终判时间',
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_record` (`record_id`),
     -- D2：管理端待审列表 WHERE status=PENDING ORDER BY id 覆盖索引（对齐 verify_event_outbox.idx_status_id 先例）

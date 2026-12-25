@@ -42,6 +42,13 @@ public interface VerifyApi {
     Result<AppealDTO> createAppeal(@RequestBody AppealCreateDTO dto);
 
     /**
+     * 按记录查询持久化的申诉单（含原始理由、终判理由与终判时间）。
+     * 无申诉时 data=null；供 record-service 仅向记录所有者展示申诉历史。
+     */
+    @GetMapping("/appeals/by-record/{recordId}")
+    Result<AppealDTO> getAppealByRecordId(@PathVariable("recordId") Long recordId);
+
+    /**
      * 触发校验（MQ 降级兜底 / 人工重放路径，幂等：按 recordId 不重算）。
      * 正常链路由 SUBMITTED 事件消费触发；本接口仅在 MQ 不可用或补数重放时使用
      * （规范「校验服务降级」主题，错误码 4001）。

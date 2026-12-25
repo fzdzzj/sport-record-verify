@@ -1,6 +1,7 @@
 package com.sportverify.api.leaderboard;
 
 import com.sportverify.api.record.dto.LeaderboardDTO;
+import com.sportverify.api.leaderboard.dto.LeaderboardContributionDTO;
 import com.sportverify.common.exception.BizException;
 import com.sportverify.common.result.Result;
 import com.sportverify.common.result.ResultCode;
@@ -42,6 +43,14 @@ public class LeaderboardApiFallback implements FallbackFactory<LeaderboardApi> {
                         + "recordId={}, cause={}", recordId, cause == null ? "unknown" : cause.toString());
                 throw new BizException(ResultCode.LEADERBOARD_SERVICE_UNAVAILABLE,
                         "榜单服务不可用：rollbackContribution");
+            }
+
+            @Override
+            public Result<LeaderboardContributionDTO> getContribution(Long recordId) {
+                log.warn("leaderboard-service 不可用，贡献账本暂不可查：recordId={}, cause={}",
+                        recordId, cause == null ? "unknown" : cause.toString());
+                throw new BizException(ResultCode.LEADERBOARD_SERVICE_UNAVAILABLE,
+                        "榜单服务不可用：getContribution");
             }
 
             @Override
