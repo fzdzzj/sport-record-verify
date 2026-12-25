@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS `sport_record` (
     `id`         BIGINT       NOT NULL AUTO_INCREMENT COMMENT '记录ID',
     `request_id` VARCHAR(64)  NOT NULL COMMENT '用户范围内唯一的幂等键',
     `request_fingerprint` CHAR(64) DEFAULT NULL COMMENT '申报内容指纹',
+    `activity_fingerprint` CHAR(64) DEFAULT NULL COMMENT '活动身份指纹（用户内唯一；旧记录为空）',
     `user_id`    BIGINT       NOT NULL COMMENT '所属用户',
     `sport_type` TINYINT      NOT NULL COMMENT '运动类型：1 RUNNING，2 CYCLING ...',
     `start_time` DATETIME     DEFAULT NULL COMMENT '开始时间',
@@ -31,6 +32,7 @@ CREATE TABLE IF NOT EXISTS `sport_record` (
     `created_at` DATETIME     DEFAULT NULL COMMENT '创建时间',
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_user_request_id` (`user_id`, `request_id`),
+    UNIQUE KEY `uk_user_activity_fingerprint` (`user_id`, `activity_fingerprint`),
     KEY `idx_user_time` (`user_id`, `created_at`),
     KEY `idx_status_created` (`status`, `created_at`),
     -- E23 R5：COALESCE 函数索引——使 myStats/queryPeriodRecords 的
@@ -68,6 +70,7 @@ CREATE TABLE IF NOT EXISTS `track_point` (
     `seq`       INT          NOT NULL COMMENT '点序号',
     `lat`       DECIMAL(10, 6) DEFAULT NULL COMMENT '纬度',
     `lng`       DECIMAL(10, 6) DEFAULT NULL COMMENT '经度',
+    `ele`       DECIMAL(8,2) DEFAULT NULL COMMENT '海拔（米）',
     `ts`        BIGINT       NOT NULL COMMENT '时间戳（毫秒）',
     `speed`     DECIMAL(6, 2) DEFAULT NULL COMMENT '瞬时速度（m/s）',
     PRIMARY KEY (`id`),

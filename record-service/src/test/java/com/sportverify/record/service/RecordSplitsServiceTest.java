@@ -6,6 +6,8 @@ import com.sportverify.api.record.dto.TrackPointDTO;
 import com.sportverify.common.exception.BizException;
 import com.sportverify.common.result.ResultCode;
 import com.sportverify.record.entity.SportRecord;
+import com.sportverify.record.entity.TrackPointArchive;
+import com.sportverify.record.mapper.TrackPointArchiveMapper;
 import com.sportverify.record.mapper.SportRecordMapper;
 import com.sportverify.record.mapper.TrackPointMapper;
 import org.junit.jupiter.api.BeforeEach;
@@ -21,6 +23,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -36,14 +40,16 @@ class RecordSplitsServiceTest {
 
     private SportRecordMapper sportRecordMapper;
     private TrackPointMapper trackPointMapper;
+    private TrackPointArchiveMapper trackPointArchiveMapper;
     private SportRecordService service;
 
     @BeforeEach
     void setUp() {
         sportRecordMapper = mock(SportRecordMapper.class);
         trackPointMapper = mock(TrackPointMapper.class);
+        trackPointArchiveMapper = mock(TrackPointArchiveMapper.class);
         service = new SportRecordService(sportRecordMapper, trackPointMapper,
-                mock(com.sportverify.record.mapper.TrackPointArchiveMapper.class),
+                trackPointArchiveMapper,
                 mock(RecordOutbox.class),
                 mock(com.sportverify.api.verify.VerifyApi.class),
                 mock(com.sportverify.api.user.UserApi.class));
@@ -60,6 +66,22 @@ class RecordSplitsServiceTest {
         p.setLat(BigDecimal.valueOf(lat));
         p.setLng(BigDecimal.ZERO);
         p.setTs(ts);
+        return p;
+    }
+
+    private static TrackPointDTO ptEle(int seq, double lat, long ts, String ele) {
+        TrackPointDTO p = pt(seq, lat, ts);
+        p.setEle(ele == null ? null : new BigDecimal(ele));
+        return p;
+    }
+
+    private static TrackPointArchive arch(int seq, double lat, long ts, String ele) {
+        TrackPointArchive p = new TrackPointArchive();
+        p.setSeq(seq);
+        p.setLat(BigDecimal.valueOf(lat));
+        p.setLng(BigDecimal.ZERO);
+        p.setTs(ts);
+        p.setEle(ele == null ? null : new BigDecimal(ele));
         return p;
     }
 
@@ -113,6 +135,46 @@ class RecordSplitsServiceTest {
         RecordSplitsDTO out = service.getRecordSplits(null, 5L);
 
         assertTrue(out.getSplits().isEmpty());
+    }
+
+    /** 归档记录（archived=1）改查 track_point_archive：热表零访问，归档点 ele 透传并参与海拔累计。 */
+    @Test
+    void getRecordSplits_archivedRecord_readsArchiveTableWithEle() {
+        SportRecord record = new SportRecord();
+        record.setId(5L);
+        record.setUserId(200L);
+        record.setArchived(1);
+        when(sportRecordMapper.selectById(5L)).thenReturn(record);
+        when(trackPointArchiveMapper.selectList(any())).thenReturn(List.of(
+                arch(0, 0, BASE_TS, "0"),
+                arch(1, latOffset(1100), BASE_TS + 300_000, "10")));
+
+        RecordSplitsDTO out = service.getRecordSplits(200L, 5L);
+
+        assertTrue(out.getHasElevationData());
+        assertEquals(2, out.getSplits().size());
+        assertEquals(10.0, out.getSplits().get(0).getElevationGain(), "0 是合法海拔，0→10 计入第 1 公里爬升");
+        assertEquals(0.0, out.getSplits().get(1).getElevationGain());
+        assertEquals(10.0, out.getTotalElevationGain());
+        assertEquals(0.0, out.getTotalElevationLoss());
+        verify(trackPointArchiveMapper).selectList(any());
+        verify(trackPointMapper, never()).selectList(any());
+    }
+
+    /** 未归档记录仍查热表（归档表零访问），避免冷热路由回归。 */
+    @Test
+    void getRecordSplits_hotRecord_readsHotTableOnly() {
+        SportRecord record = new SportRecord();
+        record.setId(5L);
+        record.setUserId(200L);
+        record.setArchived(0);
+        when(sportRecordMapper.selectById(5L)).thenReturn(record);
+        when(trackPointMapper.selectList(any())).thenReturn(List.of());
+
+        service.getRecordSplits(200L, 5L);
+
+        verify(trackPointMapper).selectList(any());
+        verify(trackPointArchiveMapper, never()).selectList(any());
     }
 
     // ==================== 切片算法（buildRecordSplits 直测） ====================
@@ -303,5 +365,57 @@ class RecordSplitsServiceTest {
         assertEquals(0.0, tail.getAvgSpeed());
         assertEquals(1, out.getFastestKm());
         assertEquals(1, out.getSlowestKm());
+    }
+
+    // ==================== 海拔增益/下降（与 web/src/utils/splits.ts 同口径） ====================
+
+    /**
+     * 2600m 六点：ele = 0,10,null,20,35,25 → km1 爬升 10（0 有效参与）、null 相邻对跳过、
+     * km2 爬升 15、km3（余程）下降 10；总量为各段之和。
+     */
+    @Test
+    void buildRecordSplits_elevationGainsLosses_perSplitWithMissingPairsSkipped() {
+        RecordSplitsDTO out = service.buildRecordSplits(1L, List.of(
+                ptEle(0, 0, BASE_TS, "0"),
+                ptEle(1, latOffset(600), BASE_TS + 60_000, "10"),
+                ptEle(2, latOffset(1100), BASE_TS + 110_000, null),
+                ptEle(3, latOffset(1500), BASE_TS + 150_000, "20"),
+                ptEle(4, latOffset(2200), BASE_TS + 220_000, "35"),
+                ptEle(5, latOffset(2600), BASE_TS + 260_000, "25")));
+
+        assertTrue(out.getHasElevationData());
+        assertEquals(2600.0, out.getTotalDistanceMeters());
+        assertEquals(3, out.getSplits().size());
+        assertEquals(10.0, out.getSplits().get(0).getElevationGain());
+        assertEquals(0.0, out.getSplits().get(0).getElevationLoss());
+        assertEquals(15.0, out.getSplits().get(1).getElevationGain());
+        assertEquals(0.0, out.getSplits().get(1).getElevationLoss());
+        assertEquals(0.0, out.getSplits().get(2).getElevationGain());
+        assertEquals(10.0, out.getSplits().get(2).getElevationLoss());
+        assertEquals(25.0, out.getTotalElevationGain());
+        assertEquals(10.0, out.getTotalElevationLoss());
+        assertEquals(out.getSplits().stream().mapToDouble(KilometerSplitDTO::getElevationGain).sum(),
+                out.getTotalElevationGain(), 1e-9, "总爬升 = splits 各段之和");
+        assertEquals(out.getSplits().stream().mapToDouble(KilometerSplitDTO::getElevationLoss).sum(),
+                out.getTotalElevationLoss(), 1e-9, "总下降 = splits 各段之和");
+    }
+
+    /** 相邻点任一 ele=null 即跳过该高差；单侧海拔仍使 hasElevationData=true，但无有效高差 → 0。 */
+    @Test
+    void buildRecordSplits_missingElePairSkipped_zeroElevationIsValid() {
+        RecordSplitsDTO skipped = service.buildRecordSplits(1L, List.of(
+                ptEle(0, 0, BASE_TS, "0"),
+                ptEle(1, latOffset(1000), BASE_TS + 100_000, null),
+                ptEle(2, latOffset(2000), BASE_TS + 200_000, "10")));
+        assertTrue(skipped.getHasElevationData());
+        assertEquals(0.0, skipped.getTotalElevationGain(), "0→null 与 null→10 两对均跳过");
+        assertEquals(0.0, skipped.getTotalElevationLoss());
+
+        RecordSplitsDTO zeroIsValid = service.buildRecordSplits(1L, List.of(
+                ptEle(0, 0, BASE_TS, "0"),
+                ptEle(1, latOffset(1000), BASE_TS + 100_000, "10")));
+        assertTrue(zeroIsValid.getHasElevationData());
+        assertEquals(10.0, zeroIsValid.getTotalElevationGain(), "ele=0 不是缺失，0→10 应计入爬升");
+        assertEquals(10.0, zeroIsValid.getSplits().get(0).getElevationGain());
     }
 }

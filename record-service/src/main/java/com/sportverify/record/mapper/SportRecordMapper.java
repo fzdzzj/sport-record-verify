@@ -60,6 +60,23 @@ public interface SportRecordMapper extends BaseMapper<SportRecord> {
     SportRecord selectByRequestId(@Param("userId") Long userId, @Param("requestId") String requestId,
                                   @Param("currentRead") boolean currentRead);
 
+    /**
+     * 按用户 + 活动身份指纹查询（新请求键重新导入同一活动时定位已有记录）。
+     *
+     * <p>{@code currentRead=true} 时追加 {@code FOR UPDATE}：提交插入撞活动唯一键
+     * （DuplicateKeyException）后，事务早先的快照读看不到并发事务刚提交的行，必须用
+     * 当前读（锁定读）回查原记录；前置查重用 {@code false} 即可。</p>
+     */
+    @Select("""
+            <script>
+            SELECT * FROM sport_record WHERE user_id = #{userId} AND activity_fingerprint = #{activityFingerprint}
+            <if test='currentRead'>FOR UPDATE</if>
+            </script>
+            """)
+    SportRecord selectByActivityFingerprint(@Param("userId") Long userId,
+                                            @Param("activityFingerprint") String activityFingerprint,
+                                            @Param("currentRead") boolean currentRead);
+
     @Select("SELECT * FROM sport_record WHERE id = #{id} FOR UPDATE")
     SportRecord selectByIdForUpdate(@Param("id") Long id);
 

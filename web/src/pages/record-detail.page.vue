@@ -309,76 +309,46 @@
             <span class="w-20 text-xs text-gray-500 text-right shrink-0">{{ formatAvgSpeed(s.avgSpeed) }}</span>
           </div>
         </div>
-        <p v-if="!hasElevationData" class="mt-1 text-xs text-gray-400">
-          该记录暂无海拔数据：轨迹点含海拔（GPX 导入 &lt;ele&gt;）即可查看海拔剖面与累计爬升/下降。
-        </p>
-        <p v-else class="mt-1 text-xs text-gray-500">
+        <p class="mt-1 text-xs text-gray-500">
           柱长按满公里耗时相对比例渲染（越快越长）：⚡绿=最快公里、🐢橙=最慢公里、末尾余程灰。
         </p>
       </div>
 
-      <!-- 海拔剖面（TASK-273）：数据含海拔（hasElevationData 或点位带 ele）时的高度折线与爬升/下降 -->
-      <div v-if="hasElevationData && elePoints.length > 1" class="mt-4">
+      <!-- 海拔剖面：以轨迹点的有效 ele 为唯一数据源（0 米有效；null/undefined/非有限值跳过）。
+           有轨迹点但全部缺失海拔时仍保留区域并明确提示；仅 1 个有效点只显示统计，不绘制折线。 -->
+      <div v-if="points.length" class="mt-4">
         <div class="mb-1 text-sm font-medium">⛰️ 海拔剖面 (Elevation Profile)</div>
-        <div class="flex flex-wrap items-center gap-4 mb-2 text-xs text-gray-600">
-          <span>累计爬升 <b class="text-green-600">+{{ splits?.totalElevationGain ?? 0 }} m</b></span>
-          <span>累计下降 <b class="text-orange-500">-{{ splits?.totalElevationLoss ?? 0 }} m</b></span>
-          <span>最高海拔 <b>{{ eleMinMax.max }} m</b></span>
-          <span>最低海拔 <b>{{ eleMinMax.min }} m</b></span>
-        </div>
-        <svg
-          :viewBox="`0 0 ${PW} ${PH}`"
-          class="w-full border border-gray-200 rounded"
-          style="max-height:200px"
-          role="img"
-          aria-label="海拔剖面示意图"
-        >
-          <polyline :points="elevationPolyline" fill="none" stroke="#52c41a" stroke-width="2" />
-          <text :x="PW - 8" :y="16" text-anchor="end" font-size="12" fill="#888">{{ eleMinMax.max }} m</text>
-          <text :x="PW - 8" :y="PH - 10" text-anchor="end" font-size="12" fill="#888">{{ eleMinMax.min }} m</text>
-        </svg>
-        <p class="mt-1 text-xs text-gray-500">
-          X=累计公里，Y=海拔（米，高在上）；累计爬升/下降与分段高差由轨迹点 ele 逐点累加。
-        </p>
+        <template v-if="hasElevationData">
+          <div class="flex flex-wrap items-center gap-4 mb-2 text-xs text-gray-600">
+            <span>累计爬升 <b class="text-green-600">+{{ elevationTotals.gain }} m</b></span>
+            <span>累计下降 <b class="text-orange-500">-{{ elevationTotals.loss }} m</b></span>
+            <span>最高海拔 <b>{{ eleMinMax.max }} m</b></span>
+            <span>最低海拔 <b>{{ eleMinMax.min }} m</b></span>
+          </div>
+          <svg
+            v-if="elePoints.length > 1"
+            :viewBox="`0 0 ${PW} ${PH}`"
+            class="w-full border border-gray-200 rounded"
+            style="max-height:200px"
+            role="img"
+            aria-label="海拔剖面示意图"
+          >
+            <polyline :points="elevationPolyline" fill="none" stroke="#52c41a" stroke-width="2" />
+            <text :x="PW - 8" :y="16" text-anchor="end" font-size="12" fill="#888">{{ eleMinMax.max }} m</text>
+            <text :x="PW - 8" :y="PH - 10" text-anchor="end" font-size="12" fill="#888">{{ eleMinMax.min }} m</text>
+          </svg>
+          <p v-if="elePoints.length < 2" class="text-xs text-gray-500">
+            仅 1 个有效海拔点，累计爬升/下降为 0 m；至少 2 个有效海拔点才绘制剖面折线。
+          </p>
+          <p v-else class="mt-1 text-xs text-gray-500">
+            X=累计公里，Y=海拔（米，高在上）；累计爬升/下降由轨迹点 ele 逐点累加，缺失点的高差跳过。
+          </p>
+        </template>
+        <p v-else class="text-xs text-gray-400">暂无数据：该记录未包含海拔信息。</p>
       </div>
 
-      <div v-if="segmentEfforts.length" class="mt-4">
-        <div class="mb-1 text-sm font-medium">赛段匹配预览</div>
-        <div
-          v-for="e in segmentEfforts"
-          :key="e.segmentId"
-          class="flex flex-wrap items-center gap-2 border border-gray-200 rounded p-2 mb-2"
-        >
-          <span class="font-medium">{{ e.segmentName || `赛段 #${e.segmentId}` }}</span>
-          <span class="text-gray-600">完赛耗时 {{ formatElapsed(e.elapsedSeconds) }}</span>
-          <span class="text-gray-600">均速 {{ formatAvgSpeed(e.avgSpeed) }}</span>
-          <a-button size="small" type="link" @click="openSegmentBoard(e)">查看历史上报</a-button>
-        </div>
-        <p class="text-xs text-gray-500">预览仅供参考，赛段上报已暂停。</p>
-      </div>
+      <SegmentResults v-if="points.length" :record-id="Number(recordId)" :points="points" />
     </a-card>
-
-    <a-modal v-model:open="segmentBoardOpen" :title="boardTitle" :footer="null">
-      <p class="mb-2 text-xs text-gray-500">
-        {{ segmentBoard.some(entry => entry.verified) ? '按赛段当前版本核验的正式成绩。' : '以下为历史上报耗时，未经核验。' }}
-      </p>
-      <a-spin :spinning="boardLoading">
-        <a-alert v-if="boardError" type="error" :message="boardError" />
-        <a-table
-          v-else
-          :data-source="segmentBoard"
-          :columns="boardColumns"
-          row-key="rank"
-          size="small"
-          :pagination="false"
-        >
-          <template #bodyCell="{ column, record }">
-            <span v-if="column.key === 'elapsed'">{{ formatElapsed(record.elapsedSeconds) }}</span>
-            <span v-else>{{ record[column.dataIndex] }}</span>
-          </template>
-        </a-table>
-      </a-spin>
-    </a-modal>
   </div>
 </template>
 
@@ -395,8 +365,6 @@ import {
   getRecordDetail,
   updateRecordVisibility,
   getRecordSplits,
-  matchSegments,
-  getSegmentLeaderboard,
   getTrackComparison,
   type TrackPointDTO,
   type VerificationResultDTO,
@@ -404,10 +372,9 @@ import {
   type RecordDetailDTO,
   type RecordSplitsDTO,
   type KilometerSplitDTO,
-  type SegmentEffortDTO,
-  type SegmentLeaderboardDTO,
   type TrackComparisonDTO,
 } from '@/api/client'
+import SegmentResults from '@/components/SegmentResults.vue'
 import { generateGpx } from '@/utils/gpx'
 import { computePaceSeries, formatPace, isDrawablePace } from '@/utils/pace'
 import { computeKilometerSplits } from '@/utils/splits'
@@ -901,8 +868,8 @@ function paceTitle(g: PaceDisplayItem): string {
 
 // ===== 公里分段配速与海拔剖面（TASK-273）=====
 // 优先消费后端 /splits 切片；任一环节失败静默降级为前端本地切片（computeKilometerSplits 同算法口径），
-// 绝不阻塞轨迹与配速主渲染。海拔维度：后端 track_point 暂无海拔列（恒 hasElevationData=false），
-// GPX 导入点位带 ele 时由本地切片/点位直接透出海拔剖面。
+// 绝不阻塞轨迹与配速主渲染。/splits 仅负责分段配速条形图；海拔展示独立由轨迹点 ele 计算，
+// 不依赖 splits.hasElevationData 或其后端汇总字段（避免旧接口/过期切片造成假剖面或误报无数据）。
 const splits = ref<RecordSplitsDTO | null>(null)
 
 /** 轨迹加载后异步切片；后端失败 → 纯前端本地切片无缝兜底 */
@@ -961,18 +928,35 @@ function barColor(s: KilometerSplitDTO): string {
 }
 
 // ===== 海拔剖面 =====
-const elePoints = computed(() =>
-  points.value.filter((p) => p.ele != null && Number.isFinite(p.ele)),
-)
+/** 有效海拔值：只有 null/undefined/非有限数值算缺失，0 米是合法海拔。 */
+function eleValueOf(p: TrackPointDTO): number | null {
+  return p.ele != null && Number.isFinite(p.ele) ? p.ele : null
+}
 
-const hasElevationData = computed(
-  () => !!splits.value?.hasElevationData || elePoints.value.length > 0,
-)
+const elePoints = computed(() => points.value.filter((p) => eleValueOf(p) !== null))
+
+/** 有轨迹点时，只要存在有效 ele 就进入海拔展示；不做任何位置/数值上的假数据兜底。 */
+const hasElevationData = computed(() => elePoints.value.length > 0)
 
 const eleMinMax = computed(() => {
   const es = elePoints.value.map((p) => p.ele as number)
   if (!es.length) return { min: 0, max: 0 }
   return { min: Math.min(...es), max: Math.max(...es) }
+})
+
+/** 累计爬升/下降：相邻两点均有有效 ele 才计高差，缺失点涉及的相邻对跳过（与 utils/splits 同口径）。 */
+const elevationTotals = computed(() => {
+  const pts = points.value
+  let gain = 0
+  let loss = 0
+  for (let i = 1; i < pts.length; i++) {
+    const a = eleValueOf(pts[i - 1])
+    const b = eleValueOf(pts[i])
+    if (a === null || b === null) continue
+    if (b > a) gain += b - a
+    else if (b < a) loss += a - b
+  }
+  return { gain: Math.round(gain * 100) / 100, loss: Math.round(loss * 100) / 100 }
 })
 
 /** 高度折线：X=累计公里（复用配速序列口径），Y=海拔归一化（高在上）；全程同海拔退化为中位横线 */
@@ -985,8 +969,8 @@ const elevationPolyline = computed(() => {
   const innerH = PH - PAD * 2
   const coords: string[] = []
   for (let i = 0; i < pts.length; i++) {
-    const ele = pts[i].ele
-    if (ele == null || !Number.isFinite(ele)) continue
+    const ele = eleValueOf(pts[i])
+    if (ele === null) continue
     const fx = total > 0 ? series[i].distKm / total : 0.5
     const fy = max > min ? (ele - min) / (max - min) : 0.5
     coords.push(`${(PAD + fx * innerW).toFixed(2)},${(PH - PAD - fy * innerH).toFixed(2)}`)
@@ -994,25 +978,8 @@ const elevationPolyline = computed(() => {
   return coords.join(' ')
 })
 
-// ===== 赛段预览与历史上报 =====
-const segmentEfforts = ref<SegmentEffortDTO[]>([])
-const segmentBoardOpen = ref(false)
-const segmentBoard = ref<SegmentLeaderboardDTO[]>([])
-const boardLoading = ref(false)
-const boardError = ref('')
-const activeSegment = ref<SegmentEffortDTO | null>(null)
-
-const boardTitle = computed(() =>
-  `${segmentBoard.value.some(entry => entry.verified) ? '赛段正式成绩' : '赛段历史上报'}${activeSegment.value?.segmentName ? '：' + activeSegment.value.segmentName : ''}`,
-)
-
-const boardColumns = [
-  { title: '名次', dataIndex: 'rank', key: 'rank' },
-  { title: '昵称', dataIndex: 'nickname', key: 'nickname' },
-  { title: '耗时', key: 'elapsed' },
-]
-
-/** 秒 → x时x分x秒（与详情耗时口径一致） */
+// ===== 分段配速展示的格式化辅助 =====
+/** 秒 → x时x分x秒（与详情耗时口径一致；公里分段耗时列使用） */
 function formatElapsed(seconds?: number): string {
   if (seconds == null || seconds < 0) return '—'
   const h = Math.floor(seconds / 3600)
@@ -1023,39 +990,10 @@ function formatElapsed(seconds?: number): string {
   return `${s}秒`
 }
 
-/** 米每秒 → km/h（一位小数） */
+/** 米每秒 → km/h（一位小数；公里分段均速列使用） */
 function formatAvgSpeed(avgSpeed?: number): string {
   if (avgSpeed == null || avgSpeed <= 0) return '—'
   return `${(avgSpeed * 3.6).toFixed(1)} km/h`
-}
-
-/** 基于当前轨迹计算预览。匹配失败时仍可查看原始轨迹。 */
-async function loadSegmentEfforts() {
-  segmentEfforts.value = []
-  if (!points.value.length) return
-  try {
-    const res = await matchSegments({ recordId: Number(recordId.value), points: points.value })
-    segmentEfforts.value = res.data || []
-  } catch {
-    segmentEfforts.value = []
-  }
-}
-
-/** 打开弹窗时拉取历史上报。 */
-async function openSegmentBoard(e: SegmentEffortDTO) {
-  activeSegment.value = e
-  segmentBoardOpen.value = true
-  boardLoading.value = true
-  boardError.value = ''
-  segmentBoard.value = []
-  try {
-    const res = await getSegmentLeaderboard(e.segmentId)
-    segmentBoard.value = res.data || []
-  } catch (err: any) {
-    boardError.value = err.code ? `[${err.code}] ${err.message}` : (err.message || '赛段榜单加载失败')
-  } finally {
-    boardLoading.value = false
-  }
 }
 
 async function load() {
@@ -1082,8 +1020,7 @@ async function load() {
       allPoints = allPoints.concat(nextBatch)
     }
     points.value = allPoints
-    // 轨迹准备完成后计算赛段预览。
-    void loadSegmentEfforts()
+    // 赛段匹配预览与历史上报弹窗由 SegmentResults 在 points 就绪后自行查询。
     // 公里分段切片（TASK-273）：有轨迹点即异步调取 /splits，失败降级本地切片，不阻断主渲染
     void loadSplits()
     // 智能纠偏对比（TASK-274）：有轨迹点即异步调取 /match/compare，失败降级纯原始轨迹

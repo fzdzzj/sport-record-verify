@@ -38,6 +38,9 @@ public class TrackPointArchive {
     /** 经度 */
     private BigDecimal lng;
 
+    /** 海拔（米，可选；0 为合法值，null 表示无数据） */
+    private BigDecimal ele;
+
     /** 时间戳（毫秒） */
     private Long ts;
 

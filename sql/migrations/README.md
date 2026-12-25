@@ -34,5 +34,7 @@ bash scripts/db/migrate.sh
 | `add-idx-record-seq.sql` | 轨迹点等索引（存量默认升级；新装无索引基线时跳过 migrate） |
 | `add-sport-type-threshold.sql` | 运动类型阈值相关结构 |
 | `add-user-role.sql` | `user.role` 列（治理面 RBAC） |
+| `add-track-elevation.sql` | 轨迹海拔列 `ele`：逻辑表 + 热/归档 16+16 分片，逐表存在性判断、可重复执行 |
+| `add-record-activity-fingerprint.sql` | 活动身份指纹 `activity_fingerprint` 列 + 用户内唯一键，可重复执行 |
 
 新增迁移时：在本目录放幂等 `.sql`，由 `migrate.sh` 按文件名顺序自动拾取；不要改 `sql/01-04` 来「补」已有卷。

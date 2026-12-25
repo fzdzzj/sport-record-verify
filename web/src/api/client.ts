@@ -14,7 +14,8 @@ export interface TrackPointDTO {
   lng: number
   ts: number
   speed?: number
-  // 海拔（米，可选；TASK-273：GPX 导入/导出透出；后端 track_point 暂无海拔列，服务端回传恒缺省）
+  // 海拔（米，可选；0 为合法值，缺省/未提供表示无数据）。GPX 导入/导出透传；
+  // 后端 TrackPointDTO / track_point / track_point_archive 已持久化，服务端回传随之带出。
   ele?: number
   // 后端 com.sportverify.api.record.dto.TrackPointDTO 会带出所属记录与用户，前端「提取 myUserId」用到
   userId?: number
@@ -26,6 +27,12 @@ export interface RecordSubmitDTO {
   points: TrackPointDTO[]
   // 可见性（RecordVisibility.code：0 公开/默认，1 好友可见，2 仅自己；可选，缺省服务端回退 PUBLIC）
   visibility?: number
+  // 起止时间（东八墙钟 ISO 字符串，可选；缺省时服务端按首末点 ts 推导）
+  startTime?: string
+  endTime?: string
+  // 距离（公里）与时长（秒），可选；缺省时服务端按轨迹推导
+  distance?: number
+  duration?: number
   // userId omitted when auth (gateway injects)
 }
 

@@ -34,6 +34,11 @@ final class SubmissionFingerprint {
                 field(digest, point.getLng());
                 field(digest, point.getTs());
                 field(digest, point.getSpeed());
+                // 兼容旧记录：无海拔时绝不追加字段，哈希与历史算法逐字节一致；有海拔（含 0）
+                // 才在 speed 后追加一个分隔字段，使含/不含 ele 的申报可区分。
+                if (point.getEle() != null) {
+                    field(digest, point.getEle());
+                }
             }
         }
         return HexFormat.of().formatHex(digest.digest());
