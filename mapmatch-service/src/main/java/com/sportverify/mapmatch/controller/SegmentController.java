@@ -68,4 +68,10 @@ public class SegmentController {
     public Result<Long> segmentVersion(@PathVariable("id") long id) {
         return Result.success(segmentService.currentVersion(id));
     }
+
+    /** 内部赛段元数据查询（leaderboard-service 为记录成绩补全赛段名称）。 */
+    @GetMapping("/internal/segments/{id}")
+    public Result<SegmentDTO> segment(@PathVariable("id") long id) {
+        return Result.success(segmentService.getSegment(id));
+    }
 }

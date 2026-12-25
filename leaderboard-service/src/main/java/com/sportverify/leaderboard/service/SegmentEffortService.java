@@ -6,8 +6,6 @@ import com.sportverify.api.mapmatch.dto.SegmentEffortDTO;
 import com.sportverify.api.mapmatch.dto.SegmentLeaderboardDTO;
 import com.sportverify.api.mapmatch.dto.SegmentMatchRequestDTO;
 import com.sportverify.api.record.RecordApi;
-import com.sportverify.api.record.RecordStatus;
-import com.sportverify.api.record.RecordVisibility;
 import com.sportverify.api.record.dto.LeaderboardRecordSource;
 import com.sportverify.api.record.dto.RecordWithPointsDTO;
 import com.sportverify.api.record.dto.TrackPointDTO;
@@ -21,15 +19,12 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
-import java.math.BigDecimal;
 import java.util.List;
 import java.util.Objects;
 
 @Slf4j
 @Service
 public class SegmentEffortService {
-    private static final BigDecimal MIN_COVERAGE = new BigDecimal("0.8000");
-
     private final RecordApi records;
     private final SegmentMatchApi segments;
     private final SegmentEffortMapper mapper;
@@ -118,12 +113,7 @@ public class SegmentEffortService {
     }
 
     private boolean eligible(LeaderboardRecordSource record) {
-        return record != null && Objects.equals(record.getVisibility(), RecordVisibility.PUBLIC.getCode())
-                && (Objects.equals(record.getStatus(), RecordStatus.PASSED.getCode())
-                    || Objects.equals(record.getStatus(), RecordStatus.RE_PASSED.getCode()))
-                && record.getSportType() != null && record.getVerifiedDistanceKm() != null
-                && record.getVerifiedDistanceKm().signum() > 0 && record.getValidCoverageRatio() != null
-                && record.getValidCoverageRatio().compareTo(MIN_COVERAGE) >= 0;
+        return SegmentFormalEligibility.eligible(record);
     }
 
     private static MapMatchPointDTO mapPoint(TrackPointDTO source) {

@@ -152,21 +152,36 @@ public class SegmentService {
                     : jdbcTemplate.queryForList(sql, sportType);
             List<SegmentDTO> out = new ArrayList<>();
             for (java.util.Map<String, Object> row : rows) {
-                SegmentDTO dto = new SegmentDTO();
-                dto.setId(((Number) row.get("id")).longValue());
-                dto.setName((String) row.get("name"));
-                Object st = row.get("sport_type");
-                dto.setSportType(st == null ? 1 : ((Number) st).intValue());
-                dto.setDistanceMeters(((Number) row.get("distance_m")).doubleValue());
-                Object ca = row.get("created_at");
-                dto.setCreatedAt(ca instanceof Timestamp ? ((Timestamp) ca).toLocalDateTime().toString()
-                        : ca == null ? null : ca.toString());
-                out.add(dto);
+                out.add(mapSegment(row));
             }
             return out;
         } catch (DataAccessException e) {
             return null;
         }
+    }
+
+    /** 单个赛段元数据；不存在或空间库不可用时返回 null（仅用于正式成绩展示的名称补全）。 */
+    public SegmentDTO getSegment(long id) {
+        try {
+            List<java.util.Map<String, Object>> rows = jdbcTemplate.queryForList(
+                    "SELECT id, name, sport_type, distance_m, created_at FROM segment WHERE id = ?", id);
+            return rows.isEmpty() ? null : mapSegment(rows.get(0));
+        } catch (DataAccessException e) {
+            return null;
+        }
+    }
+
+    private static SegmentDTO mapSegment(java.util.Map<String, Object> row) {
+        SegmentDTO dto = new SegmentDTO();
+        dto.setId(((Number) row.get("id")).longValue());
+        dto.setName((String) row.get("name"));
+        Object st = row.get("sport_type");
+        dto.setSportType(st == null ? 1 : ((Number) st).intValue());
+        dto.setDistanceMeters(((Number) row.get("distance_m")).doubleValue());
+        Object ca = row.get("created_at");
+        dto.setCreatedAt(ca instanceof Timestamp ? ((Timestamp) ca).toLocalDateTime().toString()
+                : ca == null ? null : ca.toString());
+        return dto;
     }
 
     // ==================== 两段式匹配 ====================
@@ -449,7 +464,7 @@ public class SegmentService {
 
     /** 候选赛段（精匹入参）：库行或预置赛段的统一内存形态 */
     private static class SegmentCandidate {
-        Long version;
+        private Long version;
         /** 赛段 ID */
         private long id;
 

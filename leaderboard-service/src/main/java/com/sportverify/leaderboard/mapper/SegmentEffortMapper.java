@@ -12,6 +12,9 @@ import java.util.List;
 
 public interface SegmentEffortMapper {
     record Job(long recordId, int recordVersion) { }
+    record JobState(long recordId, int recordVersion, int completedVersion) { }
+    record SegmentResultRow(long segmentId, long segmentVersion, double segmentLengthMeters,
+                            long elapsedSeconds) { }
 
     @Insert("""
             INSERT INTO leaderboard_segment_job (record_id, record_version) VALUES (#{id}, #{version})
@@ -68,4 +71,19 @@ public interface SegmentEffortMapper {
             """)
     List<SegmentLeaderboardDTO> best(@Param("segmentId") long segmentId,
                                     @Param("version") long version, @Param("size") int size);
+
+    /** 某条记录当前的赛段核验任务（无任务行返回 null）。 */
+    @Select("SELECT record_id, record_version, completed_version FROM leaderboard_segment_job "
+            + "WHERE record_id = #{id}")
+    JobState jobState(@Param("id") long recordId);
+
+    /** 某条记录指定版本已持久化的正式赛段成绩（按耗时升序）。 */
+    @Select("""
+            SELECT segment_id, segment_version, length_meters AS segment_length_meters, elapsed_seconds
+            FROM leaderboard_segment_effort
+            WHERE record_id = #{recordId} AND record_version = #{recordVersion}
+            ORDER BY elapsed_seconds, segment_id, segment_version
+            """)
+    List<SegmentResultRow> effortsForRecord(@Param("recordId") long recordId,
+                                            @Param("recordVersion") int recordVersion);
 }

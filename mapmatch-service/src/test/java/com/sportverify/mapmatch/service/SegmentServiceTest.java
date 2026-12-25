@@ -86,6 +86,26 @@ class SegmentServiceTest {
         assertEquals("2026-10-18T10:00:30", dto.getCreatedAt());
     }
 
+    @Test
+    void 单个赛段元数据_命中返回名称_缺失返回空() {
+        Map<String, Object> row = Map.of(
+                "id", 9L,
+                "name", "滨江自定义段",
+                "sport_type", 2,
+                "distance_m", 800.5,
+                "created_at", Timestamp.valueOf("2026-10-18 10:00:30"));
+        when(jdbcTemplate.queryForList(anyString(), any(Object[].class))).thenReturn(List.of(row));
+
+        SegmentDTO dto = service.getSegment(9L);
+
+        assertEquals(9L, dto.getId());
+        assertEquals("滨江自定义段", dto.getName());
+        assertEquals(800.5, dto.getDistanceMeters());
+
+        when(jdbcTemplate.queryForList(anyString(), any(Object[].class))).thenReturn(List.of());
+        assertNull(service.getSegment(404L));
+    }
+
     // ==================== 两段式匹配（正例） ====================
 
     @Test
