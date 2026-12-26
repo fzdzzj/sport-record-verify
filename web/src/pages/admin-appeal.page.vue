@@ -137,6 +137,18 @@
 
                 <a-card size="small" title="终判操作">
                   <template v-if="pendingAppeal">
+                    <div
+                      v-if="caseState === 'pending-record-unavailable'"
+                      class="mb-3"
+                      data-testid="case-record-unavailable"
+                    >
+                      <a-alert
+                        type="warning"
+                        show-icon
+                        message="记录摘要暂不可查，暂不能执行终判操作"
+                        description="记录服务暂不可用；初判证据与用户申诉理由仍可查看，请待记录服务恢复后刷新重试。"
+                      />
+                    </div>
                     <p class="text-sm text-gray-600 mb-3">
                       改判通过会让记录进入计榜流程；维持拒绝会保留原判并撤回已有贡献。请填写将向记录所有者展示的终判理由。
                     </p>
@@ -153,10 +165,17 @@
                       />
                     </a-form-item>
                     <div class="flex flex-wrap gap-2 mt-2">
-                      <a-button type="primary" :loading="reviewing" @click="onReview(true)">
+                      <a-button
+                        type="primary"
+                        :loading="reviewing"
+                        :disabled="!canReviewCase"
+                        @click="onReview(true)"
+                      >
                         改判通过（进入计榜流程）
                       </a-button>
-                      <a-button danger :loading="reviewing" @click="onReview(false)">维持拒绝</a-button>
+                      <a-button danger :loading="reviewing" :disabled="!canReviewCase" @click="onReview(false)">
+                        维持拒绝
+                      </a-button>
                     </div>
                   </template>
                   <template v-else>
@@ -175,7 +194,40 @@
                     <div v-if="caseSyncPending" class="text-xs text-blue-600 mt-2" data-testid="case-syncing">
                       同步中：终判结论已保存，记录状态与榜单贡献尚待同步；不能改为另一种终判结论。
                     </div>
-                    <div v-else class="text-xs text-gray-500 mt-2">终判结论已生效，不能再改为另一种结论。</div>
+                    <div
+                      v-else-if="caseState === 'final-effective'"
+                      class="text-xs text-gray-500 mt-2"
+                      data-testid="case-effective"
+                    >
+                      终判结论已生效，不能再改为另一种结论。
+                    </div>
+                    <div
+                      v-else-if="caseState === 'final-record-unavailable'"
+                      class="mt-2"
+                      data-testid="case-record-unavailable"
+                    >
+                      <a-alert
+                        type="warning"
+                        show-icon
+                        message="记录摘要暂不可查，无法确认终判结论是否已生效"
+                        description="终判结论已保存；记录服务暂不可用，请待记录服务恢复后刷新核对。在确认生效前不能改为另一种终判结论。"
+                      />
+                    </div>
+                    <div
+                      v-else-if="caseState === 'final-not-effective'"
+                      class="mt-2"
+                      data-testid="case-not-effective"
+                    >
+                      <a-alert
+                        type="warning"
+                        show-icon
+                        message="终判结论已保存，但记录尚未到对应终态，不能确认已生效"
+                        description="请稍后刷新核对记录状态；在确认生效前不能改为另一种终判结论。"
+                      />
+                    </div>
+                    <div v-else class="text-xs text-gray-500 mt-2" data-testid="case-state-unknown">
+                      暂无法确认终判结论状态，请刷新重试。
+                    </div>
                   </template>
 
                   <a-alert v-if="reviewError" type="error" :message="reviewError" class="mt-3" show-icon />
@@ -221,6 +273,10 @@ import {
 } from '@/api/client'
 import RecordFlowSteps from '@/components/RecordFlowSteps.vue'
 import {
+  canReviewAppealCase,
+  resolveAdminAppealCaseState,
+} from '@/utils/admin-appeal-case'
+import {
   appealStatusLabel,
   buildRecordFlow,
   businessReasonNote,
@@ -257,10 +313,13 @@ const pendingColumns = [
 
 const pendingAppeal = computed(() => selectedCase.value?.appeal.status === 0)
 const finalAppeal = computed(() => selectedCase.value?.appeal.status === 1 || selectedCase.value?.appeal.status === 2)
-const caseSyncPending = computed(() =>
-  finalAppeal.value
-  && selectedCase.value?.record?.status === 4,
-)
+const caseState = computed(() => resolveAdminAppealCaseState({
+  appealStatus: selectedCase.value?.appeal.status,
+  recordQueryStatus: selectedCase.value?.recordQueryStatus,
+  recordStatus: selectedCase.value?.record?.status,
+}))
+const canReviewCase = computed(() => canReviewAppealCase(caseState.value))
+const caseSyncPending = computed(() => caseState.value === 'final-syncing')
 const initialBusinessReasonLabel = computed(() => resolveBusinessReasonLabel(
   selectedCase.value?.verification?.businessReasonCode,
   selectedCase.value?.verification?.businessReasonLabel,
@@ -357,6 +416,10 @@ onMounted(() => {
 
 async function onReview(pass: boolean) {
   if (!selectedCase.value) return
+  if (!canReviewCase.value) {
+    reviewError.value = '记录摘要暂不可查，暂不能执行终判操作，请稍后重试'
+    return
+  }
   if (!reviewForm.value.operator.trim()) {
     reviewError.value = '请填写复核操作人'
     return

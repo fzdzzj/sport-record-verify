@@ -12,6 +12,7 @@ import com.sportverify.api.record.dto.StatusCallbackDTO;
 import com.sportverify.api.record.dto.TrackPointDTO;
 import com.sportverify.api.verify.AppealStatus;
 import com.sportverify.api.verify.BusinessReason;
+import com.sportverify.api.verify.RecordQueryStatus;
 import com.sportverify.api.verify.Verdict;
 import com.sportverify.api.verify.dto.AppealCreateDTO;
 import com.sportverify.api.verify.dto.AppealCaseDTO;
@@ -231,8 +232,10 @@ public class VerifyService {
         AppealCaseDTO dto = new AppealCaseDTO();
         dto.setAppeal(toDto(appeal));
         dto.setVerification(getVerificationResult(appeal.getRecordId()));
+        dto.setRecordQueryStatus(RecordQueryStatus.UNAVAILABLE);
         try {
             dto.setRecord(requireRecord(appeal.getRecordId()));
+            dto.setRecordQueryStatus(RecordQueryStatus.AVAILABLE);
         } catch (RuntimeException e) {
             // 记录摘要读失败不遮蔽已持久化的初判证据与用户申诉理由；终判时仍会强制校验记录状态。
             log.warn("管理员案件详情读取记录摘要失败：appealId={}, recordId={}",
