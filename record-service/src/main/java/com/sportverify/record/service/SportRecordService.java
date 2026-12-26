@@ -645,39 +645,29 @@ public class SportRecordService {
     private static final int CONTRIBUTION_LEDGER_ACTIVE = 0;
     private static final int CONTRIBUTION_LEDGER_ROLLED_BACK = 1;
 
-    /**
-     * 记录详情的榜单贡献摘要：以 leaderboard-service 的贡献账本为权威源，再结合记录当前
-     * 判定状态、可见性和贡献里程解释用户可理解的状态。
-     *
-     * <p>没有账本行不代表异常：已通过且公开、但还没被投影就是“待计入”；不满足条件则是
-     * “不符合计榜条件”。查询失败返回“暂不可查”，绝不推断成“不符合”或“已撤回”。</p>
-     */
+    /** 权威贡献账本 + 记录当前状态/核定里程；同步窗口优先于账本查询结果。 */
     private LeaderboardContributionViewDTO readLeaderboardContribution(SportRecord record,
                                                                       VerificationResultDTO verification,
                                                                       AppealDTO appeal) {
-        // 管理员终判先提交在 verify_db，记录库状态由回调/对账稍后收敛。这段窗口内不能把
-        // 记录仍为 APPEALING 解释成“不符合条件”：终判已明确，只是榜单尚未收到生效状态。
+        // 终判先提交在 verify_db，记录库状态稍后收敛；不能把 APPEALING 误报成不符合。
         if (Objects.equals(record.getStatus(), RecordStatus.APPEALING.getCode())
                 && isFinalAppeal(appeal, verification)) {
             return contributionView(record, LeaderboardContributionState.SYNCING,
                     null, null, "管理员已作出终判，正在同步记录状态，请稍后刷新榜单贡献。", true);
         }
         if (leaderboardApi == null) {
-            return contributionView(record, LeaderboardContributionState.UNAVAILABLE,
-                    null, null, "榜单贡献暂不可查，请稍后重试。", true);
+            return contributionView(record, LeaderboardContributionState.UNAVAILABLE, null, null, "榜单贡献暂不可查，请稍后重试。", true);
         }
         LeaderboardContributionDTO ledger;
         try {
             Result<LeaderboardContributionDTO> response = leaderboardApi.getContribution(record.getId());
             if (response == null || response.getCode() != 0) {
-                return contributionView(record, LeaderboardContributionState.UNAVAILABLE,
-                        null, null, "榜单贡献暂不可查，请稍后重试。", true);
+                return contributionView(record, LeaderboardContributionState.UNAVAILABLE, null, null, "榜单贡献暂不可查，请稍后重试。", true);
             }
             ledger = response.getData();
         } catch (RuntimeException e) {
             log.warn("查询榜单贡献失败，详情显式降级为暂不可查：recordId={}", record.getId(), e);
-            return contributionView(record, LeaderboardContributionState.UNAVAILABLE,
-                    null, null, "榜单贡献暂不可查，请稍后重试。", true);
+            return contributionView(record, LeaderboardContributionState.UNAVAILABLE, null, null, "榜单贡献暂不可查，请稍后重试。", true);
         }
 
         boolean eligible = isLeaderboardEligible(record);
@@ -685,8 +675,7 @@ public class SportRecordService {
         boolean active = Integer.valueOf(CONTRIBUTION_LEDGER_ACTIVE).equals(ledgerStatus);
         boolean rolledBack = Integer.valueOf(CONTRIBUTION_LEDGER_ROLLED_BACK).equals(ledgerStatus);
         if (ledger != null && !active && !rolledBack) {
-            return contributionView(record, LeaderboardContributionState.UNAVAILABLE,
-                    null, null, "榜单贡献状态暂不可查，请稍后重试。", true);
+            return contributionView(record, LeaderboardContributionState.UNAVAILABLE, null, null, "榜单贡献状态暂不可查，请稍后重试。", true);
         }
 
         if (active) {
@@ -711,14 +700,10 @@ public class SportRecordService {
             return contributionView(record, LeaderboardContributionState.PENDING_CREDIT,
                     record.verifiedOrSubmittedDistanceKm(), null, "已通过运动判定，等待榜单计入。", true);
         }
-        return contributionView(record, LeaderboardContributionState.INELIGIBLE,
-                null, null, ineligibleMessage(record), false);
+        return contributionView(record, LeaderboardContributionState.INELIGIBLE, null, null, ineligibleMessage(record), false);
     }
 
-    /**
-     * 管理员终判已持久化，但 record.status 仍为 APPEALING 时用于识别跨服务同步窗口。
-     * 申诉终态优先；兼容只有当前 verdict 已变为通过且证据仍保留拒绝初判的瞬时状态。
-     */
+    /** 申诉终态已持久化而 record.status 仍 APPEALING：跨服务同步窗口。 */
     private static boolean isFinalAppeal(AppealDTO appeal, VerificationResultDTO verification) {
         if (appeal != null && (Objects.equals(appeal.getStatus(), AppealStatus.RE_PASSED.getCode())
                 || Objects.equals(appeal.getStatus(), AppealStatus.RE_CONFIRMED.getCode()))) {
@@ -729,11 +714,7 @@ public class SportRecordService {
                 && Objects.equals(verification.getInitialVerdict(), 2);
     }
 
-    /**
-     * 与 leaderboard-service 快照阅读口径一致：通过终态 + 公开 + 正里程。
-     * 里程取 {@code COALESCE(verified_distance_km, distance)}——核定值存在（包括 0）时以它为准，
-     * 不回退到申报值；历史无核定值的记录才使用申报值。
-     */
+    /** 与榜单快照同口径：通过终态 + 公开 + COALESCE(核定值, 申报值) 为正；核定 0 不回退。 */
     private static boolean isLeaderboardEligible(SportRecord record) {
         BigDecimal distance = record == null ? null : record.verifiedOrSubmittedDistanceKm();
         return record != null
@@ -769,10 +750,8 @@ public class SportRecordService {
     }
 
     private LeaderboardContributionViewDTO contributionView(SportRecord record,
-                                                            LeaderboardContributionState state,
-                                                            BigDecimal distance,
-                                                            LocalDateTime settledAt,
-                                                            String message,
+                                                            LeaderboardContributionState state, BigDecimal distance,
+                                                            LocalDateTime settledAt, String message,
                                                             boolean retryable) {
         LeaderboardContributionViewDTO view = new LeaderboardContributionViewDTO();
         view.setRecordId(record.getId());
