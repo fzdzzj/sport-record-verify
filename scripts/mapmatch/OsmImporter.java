@@ -18,11 +18,15 @@ import java.util.Map;
  *
  * <p>输入：Overpass API 下载的 OSM XML 路网切片（node + way）；
  * 输出：stdout 打印 road_edge 表的批量 INSERT SQL，由导入脚本经
- * {@code docker exec psql} 灌入 PostGIS。用法：{@code java OsmImporter.java <osm文件> [目标表名]}。</p>
+ * {@code docker exec psql} 灌入 PostGIS。用法：{@code java OsmImporter.java <osm文件> [目标表名] [导入配置]}。</p>
  *
  * <p>表名参数化（E17-② 影子表导入）：第二个命令行参数为导入目标表名，缺省 {@code road_edge}
  * 保持向后兼容。表名仅由 {@code import-road-network.sh} 内部常量传入（影子表
  * {@code road_edge_staging}），<b>非用户输入</b>——不并发走该入口，故无 SQL 注入面。</p>
+ *
+ * <p>第三个参数为导入配置（导入脚本内部常量，非用户输入）：缺省 {@code candidate}（当前白名单，
+ * 含 {@code highway=track}，实测 7,676 边）；{@code legacy-7621} 使用旧白名单（排除 track），
+ * 仅用于双版回归对比，实测 7,621 边。两版共用同一固定 OSM 文件，源哈希相同。</p>
  *
  * <p>为什么自写解析器而不用 osm2pgsql：osm2pgsql 面向国家级全量数据，产出表结构
  * （planet_osm_line 等）冗余且需额外镜像；单城市切片只有 node/way 两类元素，
@@ -32,6 +36,12 @@ public class OsmImporter {
 
     /** 缺省导入目标表名（E17-②：第二个命令行参数可覆盖为影子表，见脚本内部常量） */
     private static final String DEFAULT_TARGET_TABLE = "road_edge";
+
+    /** 当前候选导入配置：白名单含 track（7,676 边） */
+    private static final String PROFILE_CANDIDATE = "candidate";
+
+    /** 旧白名单回归配置：仅排除 highway=track（7,621 边），其余规则与候选一致 */
+    private static final String PROFILE_LEGACY_7621 = "legacy-7621";
 
     /** OSM highway 标签 → 道路等级（1=高速/快速 2=主干 3=次干 4=支路/居住 5=步行/骑行/林间道） */
     private static final Map<String, Integer> ROAD_LEVEL = Map.ofEntries(
@@ -53,11 +63,23 @@ public class OsmImporter {
         // GBK 字节，psql 侧按 UTF8 校验直接报 invalid byte sequence（实测踩坑 0xc4 0xcf）
         System.setOut(new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8));
         if (args.length < 1) {
-            System.err.println("用法：java OsmImporter.java <osm切片文件.xml> [目标表名，缺省 road_edge]");
+            System.err.println("用法：java OsmImporter.java <osm切片文件.xml> [目标表名，缺省 road_edge]"
+                    + " [candidate|legacy-7621，缺省 candidate]");
             System.exit(2);
         }
         // E17-②：导入目标表名（第二个参数），缺省 road_edge 向后兼容；仅脚本内部常量传入，非用户输入
         String targetTable = args.length >= 2 ? args[1] : DEFAULT_TARGET_TABLE;
+        String profile = args.length >= 3 ? args[2] : PROFILE_CANDIDATE;
+        boolean legacyWithoutTrack;
+        switch (profile) {
+            case PROFILE_CANDIDATE -> legacyWithoutTrack = false;
+            case PROFILE_LEGACY_7621 -> legacyWithoutTrack = true;
+            default -> {
+                System.err.println("错误：未知导入配置 " + profile + "（只支持 candidate / legacy-7621）");
+                System.exit(2);
+                legacyWithoutTrack = false;
+            }
+        }
         // StAX 流式解析：node 全量进内存（单城市切片十万点级，内存可控），
         // way 先攒元数据与 nd 引用序列，解析完成后统一生成 SQL（way 引用的 node 必已入表）
         Map<Long, double[]> nodes = new HashMap<>(1 << 18);   // nodeId -> [lat, lon]
@@ -97,7 +119,8 @@ public class OsmImporter {
                             String k = r.getAttributeValue(null, "k"), v = r.getAttributeValue(null, "v");
                             if ("name".equals(k)) {
                                 curName = v;
-                            } else if ("highway".equals(k) && ROAD_LEVEL.containsKey(v)) {
+                            } else if ("highway".equals(k) && ROAD_LEVEL.containsKey(v)
+                                    && !(legacyWithoutTrack && "track".equals(v))) {
                                 curHighway = v;   // 只收白名单类型：机动车道 + 步行/骑行道，排除 construction 等噪音
                             }
                         }
@@ -145,7 +168,8 @@ public class OsmImporter {
             System.out.println(batch.append(';'));
             emitted += inBatch;
         }
-        System.err.printf(Locale.ROOT, "解析完成：导入 %d 条道路边，跳过 %d 条（白名单外/顶点缺失）%n", emitted, skippedWay);
+        System.err.printf(Locale.ROOT, "解析完成：配置 %s，导入 %d 条道路边，跳过 %d 条（白名单外/顶点缺失）%n",
+                profile, emitted, skippedWay);
     }
 
     /** 把 way 的 nd 引用序列拼成 WKT 坐标串 "lon lat,lon lat,..."（WKT 是 x,y = 经度,纬度） */

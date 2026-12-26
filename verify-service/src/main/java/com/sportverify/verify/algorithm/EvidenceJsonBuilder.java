@@ -43,6 +43,8 @@ public final class EvidenceJsonBuilder {
         evidence.put("ruleVersion", result.getRuleVersion());
         evidence.put("ruleSnapshot", result.getRuleSnapshot() == null ? null : objectMapper.readTree(result.getRuleSnapshot()));
         evidence.put("roadDatasetVersion", result.getRoadDatasetVersion());
+        evidence.put("roadDatasetId", result.getRoadDatasetId());
+        evidence.put("sourceOsmSha256", result.getSourceOsmSha256());
         evidence.put("ruleOutcomes", result.getRuleOutcomes());
         evidence.put("verifiedDistanceKm", result.getVerifiedDistanceKm());
         evidence.put("verifiedDurationSeconds", result.getVerifiedDurationSeconds());

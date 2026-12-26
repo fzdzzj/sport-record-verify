@@ -105,6 +105,52 @@ class MapMatchSqlContractTest {
                 "segment.geom 列必须走 GIST 空间索引，不得退化为 BTREE（无法加速 ST_DWithin）");
     }
 
+    /**
+     * 路网身份契约：元数据表两列独立、脚本/DTO 规范化摘要使用全序键与 COLLATE "C"，
+     * 边表与元数据影子表在同一事务内成对切换（不能只换 road_edge 漏换元数据）。
+     */
+    @Test
+    void 路网身份契约_元数据表与规范化摘要与原子切换全锁定() throws IOException, ReflectiveOperationException {
+        String schemaDdl = readRepoFile("scripts/mapmatch/road_schema.sql");
+        for (String fragment : List.of(
+                "CREATE TABLE IF NOT EXISTS road_dataset_metadata",
+                "road_dataset_id    TEXT NOT NULL",
+                "source_osm_sha256  VARCHAR(64) NOT NULL",
+                "edge_count", "track_count", "total_meters", "importer", "imported_at")) {
+            assertTrue(schemaDdl.contains(fragment), "road_schema.sql 必须包含路网元数据片段: " + fragment);
+        }
+        String script = readRepoFile("scripts/mapmatch/import-road-network.sh");
+        for (String fragment : List.of(
+                "ORDER BY osm_way_id ASC, highway_type COLLATE \\\"C\\\" ASC",
+                "ST_AsText(geom) COLLATE \\\"C\\\" ASC",
+                "E'\\t'",
+                "E'\\n'",
+                "CASE WHEN count(*) > 0 THEN E'\\n' ELSE '' END",
+                "sports-roadnet:v1:$CANONICAL_DIGEST",
+                "ALTER TABLE road_dataset_metadata RENAME TO road_dataset_metadata_old;",
+                "ALTER TABLE road_dataset_metadata_staging RENAME TO road_dataset_metadata;",
+                "ALTER TABLE road_dataset_metadata_old RENAME TO road_dataset_metadata_staging;",
+                "IMPORT_PROFILE", "legacy-7621")) {
+            assertTrue(script.contains(fragment), "import-road-network.sh 必须包含路网身份片段: " + fragment);
+        }
+        for (String field : List.of("CANONICAL_ROAD_DATASET_ID_SQL", "ROAD_DATASET_METADATA_SQL")) {
+            Field f = MapMatchService.class.getDeclaredField(field);
+            f.setAccessible(true);
+            String sql = (String) f.get(null);
+            if ("CANONICAL_ROAD_DATASET_ID_SQL".equals(field)) {
+                assertTrue(sql.contains("COLLATE \"C\""), field + " 必须显式 COLLATE \"C\"");
+                assertTrue(sql.contains("ST_AsText(geom)"), field + " 必须用 ST_AsText(geom)");
+                assertTrue(sql.contains("ORDER BY osm_way_id ASC, highway_type COLLATE \"C\" ASC, "
+                        + "road_level ASC, ST_AsText(geom) COLLATE \"C\" ASC"), "规范化全序键不得只按 osm_way_id");
+                assertTrue(sql.contains("E'\\n'") && sql.contains("count(*) > 0"), "非空边集必须末尾 LF");
+                assertTrue(sql.contains("E'\\t'"), "TSV 字段必须用 TAB 分隔（不是逗号）");
+            } else {
+                assertTrue(sql.contains("road_dataset_id") && sql.contains("source_osm_sha256"),
+                        "元数据查询必须同时取实际 ID 与独立源 SHA");
+            }
+        }
+    }
+
     /** 反射读取生产常量（不连库）：绑定编译产物，改 SQL 不改测试即红 */
     private static String candidateSqlConstant() throws ReflectiveOperationException {
         Field field = MapMatchService.class.getDeclaredField("CANDIDATE_SQL");
