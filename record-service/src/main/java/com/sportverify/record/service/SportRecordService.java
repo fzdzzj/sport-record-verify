@@ -5,8 +5,10 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.toolkit.IdWorker;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.sportverify.api.leaderboard.LeaderboardApi;
+import com.sportverify.api.leaderboard.dto.LeaderboardContributionDTO;
 import com.sportverify.api.record.RecordStatus;
 import com.sportverify.api.record.RecordVisibility;
+import com.sportverify.api.record.LeaderboardContributionState;
 import com.sportverify.api.record.SportType;
 import com.sportverify.api.record.dto.MyStatsDTO;
 import com.sportverify.api.record.dto.MyStreakDTO;
@@ -18,6 +20,7 @@ import com.sportverify.api.record.dto.RecordSummaryDTO;
 import com.sportverify.api.record.dto.RecordWithPointsDTO;
 import com.sportverify.api.record.dto.SportRecordDTO;
 import com.sportverify.api.record.dto.StatusCallbackDTO;
+import com.sportverify.api.record.dto.LeaderboardContributionViewDTO;
 import com.sportverify.api.record.dto.TrackPointDTO;
 import com.sportverify.api.record.dto.FeedItemDTO;
 import com.sportverify.api.record.dto.WeeklyDigestDTO;
@@ -470,10 +473,27 @@ public class SportRecordService {
      * 不抛出、不回滚已提交的删除；残留 ACTIVE 锚点由对账/人工收敛。</p>
      */
     void rollbackLeaderboardContribution(Long recordId) {
+        if (leaderboardApi == null) {
+            return;
+        }
         try {
             leaderboardApi.rollbackContribution(recordId);
         } catch (Exception e) {
             log.warn("榜单贡献回撤失败（best-effort 留证，锚点可能残留 ACTIVE 待收敛）：recordId={}", recordId, e);
+        }
+    }
+
+    /** 有事务时等提交成功再执行跨服务副作用；无事务（单测/非代理调用）立即执行。 */
+    private static void runAfterCommitOrNow(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
         }
     }
 
@@ -578,8 +598,138 @@ public class SportRecordService {
         return dto;
     }
 
+    /** 详情页的判定查询失败时只隐藏该模块，不让整条记录不可看。 */
+    private VerificationResultDTO readVerificationResultSafely(Long recordId) {
+        try {
+            Result<VerificationResultDTO> response = verifyApi.getVerificationResult(recordId);
+            if (response != null && response.getCode() == 0) {
+                return response.getData();
+            }
+            log.warn("记录详情读取判定失败（降级为空）：recordId={}, response={}", recordId,
+                    response == null ? "null" : response.getMessage());
+        } catch (RuntimeException e) {
+            log.warn("记录详情读取判定异常（降级为空）：recordId={}", recordId, e);
+        }
+        return null;
+    }
+
+    private static final int CONTRIBUTION_LEDGER_ACTIVE = 0;
+    private static final int CONTRIBUTION_LEDGER_ROLLED_BACK = 1;
+
     /**
-     * 记录详情基础指标（TASK-245 B22）：返回单条记录的运动类型/距离/时长/起止时间/状态/可见性。
+     * 记录详情的榜单贡献摘要：以 leaderboard-service 的贡献账本为权威源，再结合记录当前的
+     * 判定状态、可见性和贡献里程解释四种用户可理解的状态。
+     *
+     * <p>没有账本行不代表异常：已通过且公开、但还没被投影就是“待计入”；不满足条件则是
+     * “不符合计榜条件”。查询失败返回“暂不可查”，绝不推断成“不符合”或“已撤回”。</p>
+     */
+    private LeaderboardContributionViewDTO readLeaderboardContribution(SportRecord record) {
+        if (leaderboardApi == null) {
+            return contributionView(record, LeaderboardContributionState.UNAVAILABLE,
+                    null, null, "榜单贡献暂不可查，请稍后重试。", true);
+        }
+        LeaderboardContributionDTO ledger;
+        try {
+            Result<LeaderboardContributionDTO> response = leaderboardApi.getContribution(record.getId());
+            if (response == null || response.getCode() != 0) {
+                return contributionView(record, LeaderboardContributionState.UNAVAILABLE,
+                        null, null, "榜单贡献暂不可查，请稍后重试。", true);
+            }
+            ledger = response.getData();
+        } catch (RuntimeException e) {
+            log.warn("查询榜单贡献失败，详情显式降级为暂不可查：recordId={}", record.getId(), e);
+            return contributionView(record, LeaderboardContributionState.UNAVAILABLE,
+                    null, null, "榜单贡献暂不可查，请稍后重试。", true);
+        }
+
+        boolean eligible = isLeaderboardEligible(record);
+        Integer ledgerStatus = ledger == null ? null : ledger.getStatus();
+        boolean active = Integer.valueOf(CONTRIBUTION_LEDGER_ACTIVE).equals(ledgerStatus);
+        boolean rolledBack = Integer.valueOf(CONTRIBUTION_LEDGER_ROLLED_BACK).equals(ledgerStatus);
+        if (ledger != null && !active && !rolledBack) {
+            return contributionView(record, LeaderboardContributionState.UNAVAILABLE,
+                    null, null, "榜单贡献状态暂不可查，请稍后重试。", true);
+        }
+
+        if (active) {
+            if (eligible) {
+                return contributionView(record, LeaderboardContributionState.CREDITED,
+                        ledger.getDistance(), ledger.getSettledAt(), "记录的贡献里程已计入榜单。", false);
+            }
+            return contributionView(record, LeaderboardContributionState.WITHDRAWING,
+                    ledger.getDistance(), ledger.getSettledAt(),
+                    "记录当前已不符合计榜条件，贡献撤回正在处理，请稍后刷新。", true);
+        }
+        if (rolledBack) {
+            if (eligible) {
+                return contributionView(record, LeaderboardContributionState.PENDING_CREDIT,
+                        record.getDistance(), ledger.getSettledAt(),
+                        "记录已重新符合计榜条件，等待重新计入榜单。", true);
+            }
+            return contributionView(record, LeaderboardContributionState.WITHDRAWN,
+                    ledger.getDistance(), ledger.getSettledAt(), withdrawnMessage(record), false);
+        }
+        if (eligible) {
+            return contributionView(record, LeaderboardContributionState.PENDING_CREDIT,
+                    record.getDistance(), null, "已通过运动判定，等待榜单计入。", true);
+        }
+        return contributionView(record, LeaderboardContributionState.INELIGIBLE,
+                null, null, ineligibleMessage(record), false);
+    }
+
+    /** 与 leaderboard-service 的入榜闸门保持一致：通过终态 + 公开 + 正里程。 */
+    private static boolean isLeaderboardEligible(SportRecord record) {
+        return record != null
+                && (Objects.equals(record.getStatus(), RecordStatus.PASSED.getCode())
+                || Objects.equals(record.getStatus(), RecordStatus.RE_PASSED.getCode()))
+                && Objects.equals(record.getVisibility(), RecordVisibility.PUBLIC.getCode())
+                && record.getDistance() != null && record.getDistance().signum() > 0;
+    }
+
+    private static String ineligibleMessage(SportRecord record) {
+        if (!Objects.equals(record.getStatus(), RecordStatus.PASSED.getCode())
+                && !Objects.equals(record.getStatus(), RecordStatus.RE_PASSED.getCode())) {
+            return "运动判定尚未通过，暂不符合计榜条件。";
+        }
+        if (!Objects.equals(record.getVisibility(), RecordVisibility.PUBLIC.getCode())) {
+            return "仅公开且通过判定的记录会计入榜单。";
+        }
+        return "申报里程为 0，不符合计榜条件。";
+    }
+
+    private static String withdrawnMessage(SportRecord record) {
+        if (Objects.equals(record.getVisibility(), RecordVisibility.PRIVATE.getCode())) {
+            return "记录已改为仅自己可见，榜单贡献已撤回。";
+        }
+        if (Objects.equals(record.getVisibility(), RecordVisibility.FRIENDS.getCode())) {
+            return "记录已改为好友可见，榜单贡献已撤回。";
+        }
+        if (!Objects.equals(record.getStatus(), RecordStatus.PASSED.getCode())
+                && !Objects.equals(record.getStatus(), RecordStatus.RE_PASSED.getCode())) {
+            return "运动判定未通过或已改判撤回，榜单贡献已撤回。";
+        }
+        return "记录已不符合计榜条件，榜单贡献已撤回。";
+    }
+
+    private LeaderboardContributionViewDTO contributionView(SportRecord record,
+                                                            LeaderboardContributionState state,
+                                                            BigDecimal distance,
+                                                            LocalDateTime settledAt,
+                                                            String message,
+                                                            boolean retryable) {
+        LeaderboardContributionViewDTO view = new LeaderboardContributionViewDTO();
+        view.setRecordId(record.getId());
+        view.setState(state);
+        view.setLabel(state.getLabel());
+        view.setMessage(message);
+        view.setDistance(distance);
+        view.setSettledAt(settledAt);
+        view.setRetryable(retryable);
+        return view;
+    }
+
+    /**
+     * 记录详情：返回基础指标，并补充运动判定/简明原因、仅本人可见的申诉历史和跨服务榜单贡献摘要。
      *
      * <p>归属校验（与 deleteRecord/appeal 同款，见 ADR-0007）：caller 非空且非记录归属人 → 403 越权；
      * caller=null（鉴权关闭降级态）放行，零改动降级旧行为。详情读数不对 FRIENDS/PUBLIC 陌生人开放
@@ -598,6 +748,10 @@ public class SportRecordService {
         }
         SportRecordDTO dto = new SportRecordDTO();
         BeanUtils.copyProperties(record, dto);
+        // 运动判定、申诉/终判历史、榜单贡献分开展示；各查询失败不阻断基础详情。
+        dto.setVerificationResult(readVerificationResultSafely(recordId));
+        dto.setAppeal(getAppeal(recordId, caller));
+        dto.setLeaderboardContribution(readLeaderboardContribution(record));
         return dto;
     }
 
@@ -634,6 +788,11 @@ public class SportRecordService {
             record.setVersion(record.getVersion() + 1);
             record.setVisibility(visibility);
             recordOutbox.appendVisibility(recordId, record.getUserId(), record.getVersion(), record.getStatus());
+            // 改为好友可见/仅自己后先 best-effort 即时撤回，避免用户看到旧“已计入”；
+            // outbox 投影仍负责最终收敛，重复回撤幂等，失败只留证不阻断可见性保存。
+            if (!Integer.valueOf(RecordVisibility.PUBLIC.getCode()).equals(visibility)) {
+                runAfterCommitOrNow(() -> rollbackLeaderboardContribution(recordId));
+            }
         }
         SportRecordDTO dto = new SportRecordDTO();
         BeanUtils.copyProperties(record, dto);
@@ -1040,8 +1199,9 @@ public class SportRecordService {
      *       前端据此决定是否渲染进度条与禁用重复提交（杜绝 3005 重复建单冲突）。</li>
      * </ul>
      *
-     * <p>申诉理由与管理员复核结论（recheckResult）存于 verify_db，需 verify-service 开放按 recordId
-     * 查询端点后方可透出；当前白名单不含 verify-service，渲染面以进度与结论态为主（文档如实记录该局限）。</p>
+     * <p>申诉理由、终判理由与时间存于 verify_db，经 verify-service 内部接口按 recordId 查询后，
+     * 只向记录所有者透出可公开字段（不含复核操作人账号）。审核服务暂时不可用时回退到记录侧
+     * 已受理的理由和阶段，因此申诉后仍可追踪，不会因跨服务读失败丢失全部进度。</p>
      *
      * @param recordId 记录 id
      * @param caller   调用者 userId（鉴权开启时为网关注入，关闭时为 null）
@@ -1055,18 +1215,46 @@ public class SportRecordService {
         if (caller != null && !caller.equals(record.getUserId())) {
             throw new BizException(ResultCode.FORBIDDEN);
         }
-        AppealDTO appeal = new AppealDTO();
-        appeal.setRecordId(recordId);
-        appeal.setUserId(record.getUserId());
-        Integer status = record.getStatus();
-        if (RecordStatus.APPEALING.getCode() == status) {
-            appeal.setStatus(AppealStatus.PENDING.getCode());
-        } else if (RecordStatus.RE_PASSED.getCode() == status) {
-            appeal.setStatus(AppealStatus.RE_PASSED.getCode());
-        } else if (RecordStatus.RE_CONFIRMED.getCode() == status) {
-            appeal.setStatus(AppealStatus.RE_CONFIRMED.getCode());
+        AppealDTO appeal = null;
+        try {
+            Result<AppealDTO> response = verifyApi.getAppealByRecordId(recordId);
+            if (response != null && response.getCode() == 0 && response.getData() != null) {
+                appeal = response.getData();
+            }
+        } catch (RuntimeException e) {
+            // 审核服务短暂不可用不阻断轨迹/详情读取；保留记录侧已持久化的申诉理由与阶段。
+            log.warn("查询申诉详情失败，回退记录侧受理信息：recordId={}", recordId, e);
         }
+        if (appeal == null) {
+            appeal = new AppealDTO();
+            appeal.setRecordId(recordId);
+            appeal.setUserId(record.getUserId());
+            appeal.setReason(record.getAppealReason());
+            appeal.setStatus(statusFromRecord(record.getStatus()));
+        } else {
+            appeal.setRecordId(recordId);
+            appeal.setUserId(record.getUserId());
+            if (appeal.getStatus() == null) {
+                appeal.setStatus(statusFromRecord(record.getStatus()));
+            }
+        }
+        // 复核操作人是内部账号，不对记录所有者透出；终判理由 recheckResult 是公开字段。
+        appeal.setOperator(null);
         return appeal;
+    }
+
+    /** 记录状态 → 申诉状态（仅用于审核服务不可用时的所有者进度回退）。 */
+    private static Integer statusFromRecord(Integer recordStatus) {
+        if (Objects.equals(RecordStatus.APPEALING.getCode(), recordStatus)) {
+            return AppealStatus.PENDING.getCode();
+        }
+        if (Objects.equals(RecordStatus.RE_PASSED.getCode(), recordStatus)) {
+            return AppealStatus.RE_PASSED.getCode();
+        }
+        if (Objects.equals(RecordStatus.RE_CONFIRMED.getCode(), recordStatus)) {
+            return AppealStatus.RE_CONFIRMED.getCode();
+        }
+        return null;
     }
 
     /**

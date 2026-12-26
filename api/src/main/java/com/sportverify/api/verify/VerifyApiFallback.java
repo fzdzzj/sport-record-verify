@@ -48,6 +48,11 @@ public class VerifyApiFallback implements FallbackFactory<VerifyApi> {
             }
 
             @Override
+            public Result<com.sportverify.api.verify.dto.AppealDTO> getAppealByRecordId(Long recordId) {
+                throw degrade("getAppealByRecordId:" + recordId, cause);
+            }
+
+            @Override
             public Result<Void> triggerVerify(Long recordId) {
                 throw degrade("triggerVerify:" + recordId, cause);
             }

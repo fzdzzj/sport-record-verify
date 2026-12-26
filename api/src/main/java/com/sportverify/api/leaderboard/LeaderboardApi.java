@@ -1,6 +1,7 @@
 package com.sportverify.api.leaderboard;
 
 import com.sportverify.api.record.dto.LeaderboardDTO;
+import com.sportverify.api.leaderboard.dto.LeaderboardContributionDTO;
 import com.sportverify.common.result.Result;
 import lombok.Data;
 import org.springframework.cloud.openfeign.FeignClient;
@@ -57,6 +58,13 @@ public interface LeaderboardApi {
      */
     @PostMapping("/leaderboard/records/{recordId}/rollback")
     Result<Void> rollbackContribution(@PathVariable("recordId") Long recordId);
+
+    /**
+     * 只读查询单条记录的榜单贡献账本（无贡献行时 data=null）。
+     * 记录服务据此向所有者展示“待计入/已计入/不符合/已撤回”的权威状态。
+     */
+    @GetMapping("/leaderboard/contributions/{recordId}")
+    Result<LeaderboardContributionDTO> getContribution(@PathVariable("recordId") Long recordId);
 
     /**
      * 跑团里程入账（TASK-276 R2）：record-service 在运动记录终态迁移成功后按<b>净额增量</b>

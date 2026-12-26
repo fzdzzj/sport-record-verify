@@ -41,4 +41,7 @@ public class Appeal {
 
     /** 创建时间 */
     private LocalDateTime createdAt;
+
+    /** 终判时间；待审申诉为空。 */
+    private LocalDateTime reviewedAt;
 }

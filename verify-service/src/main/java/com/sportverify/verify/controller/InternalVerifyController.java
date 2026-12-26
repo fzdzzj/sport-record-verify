@@ -38,6 +38,12 @@ public class InternalVerifyController {
         return Result.success(verifyService.createAppeal(dto));
     }
 
+    /** 按记录查询申诉历史（record-service 仅在验证所有者后透出可公开字段）。 */
+    @GetMapping("/appeals/by-record/{recordId}")
+    public Result<AppealDTO> getAppealByRecordId(@PathVariable("recordId") Long recordId) {
+        return Result.success(verifyService.getAppealByRecordId(recordId));
+    }
+
     /** 触发校验（MQ 降级兜底 / 人工重放，幂等：按 recordId 不重算） */
     @PostMapping("/records/{recordId}/verify")
     public Result<Void> triggerVerify(@PathVariable("recordId") Long recordId) {

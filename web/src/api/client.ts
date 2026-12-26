@@ -37,11 +37,21 @@ export interface RecordSubmitResultDTO {
   message?: string
 }
 
+export interface DecisionReasonDTO {
+  rule: string
+  level: 'HARD' | 'SOFT' | 'INFO' | string
+  title: string
+  detail: string
+  occurrences: number
+}
+
 export interface VerificationResultDTO {
   recordId: number
   verdict: number // 0=VERIFYING, 1=PASSED, 2=REJECTED
+  initialVerdict?: number | null
   score?: number
   ruleHits?: string
+  decisionReasons?: DecisionReasonDTO[]
   checkedAt?: string
 }
 
@@ -249,6 +259,30 @@ export interface RecordDetailDTO {
   status?: number
   // 可见性（0 公开/1 好友可见/2 仅自己）；详情卡片据此渲染并原地修改
   visibility?: number
+  /** 运动判定（含面向当事人的简明原因；管理员另可看完整原始证据）。 */
+  verificationResult?: VerificationResultDTO | null
+  /** 仅记录所有者可见的申诉/终判历史。 */
+  appeal?: RecordAppealDTO | null
+  /** 榜单贡献独立状态，来自贡献账本权威查询。 */
+  leaderboardContribution?: LeaderboardContributionViewDTO | null
+}
+
+export type LeaderboardContributionState =
+  | 'PENDING_CREDIT'
+  | 'CREDITED'
+  | 'INELIGIBLE'
+  | 'WITHDRAWN'
+  | 'WITHDRAWING'
+  | 'UNAVAILABLE'
+
+export interface LeaderboardContributionViewDTO {
+  recordId: number
+  state: LeaderboardContributionState
+  label: string
+  message: string
+  distance?: number | null
+  settledAt?: string | null
+  retryable?: boolean
 }
 
 /** 记录详情基础指标（GET /record/api/records/{id}，TASK-245 B22）；归属由服务端校验（本人可查）。 */
@@ -270,6 +304,7 @@ export interface RecordAppealDTO {
   operator?: string
   recheckResult?: string
   createdAt?: string
+  reviewedAt?: string
 }
 
 /** 申诉追踪（TASK-245 B26）：GET /record/api/records/{id}/appeal，归属由服务端校验；无申诉时 data.status 为 null。 */
@@ -821,11 +856,23 @@ export interface AppealDTO {
   operator?: string
   recheckResult?: string
   createdAt?: string
+  reviewedAt?: string
+}
+
+export interface AppealCaseDTO {
+  appeal: AppealDTO
+  verification: VerificationResultDTO
+  record: RecordDetailDTO
 }
 
 /** 待审核申诉列表（B15 申诉待审闭环，GET /admin/api/appeals/pending）：按 id DESC 返回全部 PENDING 申诉。 */
 export async function fetchPendingAppeals(): Promise<Result<AppealDTO[]>> {
   return api.get('/admin/api/appeals/pending')
+}
+
+/** 管理员从待审列表点进案件：同屏读取初判证据、申诉理由与记录摘要（GET /admin/api/appeals/{id}）。 */
+export async function fetchAppealCase(id: number | string): Promise<Result<AppealCaseDTO>> {
+  return api.get(`/admin/api/appeals/${id}`)
 }
 
 // ===== Outbox 消息补偿与死信看板（TASK-246 B20） =====

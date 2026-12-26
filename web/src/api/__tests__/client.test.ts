@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { AxiosError, type AxiosResponse } from 'axios'
 import api from '@/api/client'
 import { getAccessToken, setAuthFailHandler, setTokens } from '@/utils/token'
-import { deleteGoal, delRecord, deleteFriend, getFeed, getLikesBatch, getMyGoals, getMyRecords, getMyStats, reviewAppeal, submitAppeal, upsertGoal, fetchPendingAppeals, batchMarkNotificationsAsRead, getRecordDetail, updateRecordVisibility, getRecordAppeal, batchAcceptFriendRequests, batchRejectFriendRequests, getUserProfile, updateUserProfile, fetchExhaustedOutbox, replayExhaustedOutbox, cleanSentOutbox, clearReadNotifications } from '@/api/client'
+import { deleteGoal, delRecord, deleteFriend, getFeed, getLikesBatch, getMyGoals, getMyRecords, getMyStats, reviewAppeal, submitAppeal, upsertGoal, fetchPendingAppeals, fetchAppealCase, batchMarkNotificationsAsRead, getRecordDetail, updateRecordVisibility, getRecordAppeal, batchAcceptFriendRequests, batchRejectFriendRequests, getUserProfile, updateUserProfile, fetchExhaustedOutbox, replayExhaustedOutbox, cleanSentOutbox, clearReadNotifications } from '@/api/client'
 
 
 // adapter 注入范式：替换 api.defaults.adapter 为 vi.fn 模拟传输层，
@@ -530,6 +530,30 @@ describe('client.ts fetchPendingAppeals（B15）', () => {
     const call = adapter.mock.calls[0][0] as { url: string; method?: string }
     expect(call.url).toBe('/admin/api/appeals/pending')
     expect(call.method?.toLowerCase() || 'get').toBe('get')
+  })
+})
+
+describe('client.ts fetchAppealCase（管理员案件详情）', () => {
+  it('GET /admin/api/appeals/{id} returns the same-screen case payload', async () => {
+    const caseBody = {
+      code: 0,
+      message: 'ok',
+      data: {
+        appeal: { id: 12, recordId: 5, userId: 100, status: 0, reason: '复核理由' },
+        verification: { recordId: 5, verdict: 2, ruleHits: '{"hits":[]}', decisionReasons: [] },
+        record: { id: 5, sportType: 1, status: 4 },
+      },
+    }
+    adapter.mockImplementationOnce((config: unknown) => Promise.resolve(ok(config, caseBody)))
+
+    const res = await fetchAppealCase(12)
+    const call = adapter.mock.calls[0][0]
+
+    expect(call.url).toBe('/admin/api/appeals/12')
+    expect(call.method).toBe('get')
+    expect(res.data.appeal.reason).toBe('复核理由')
+    expect(res.data.verification.ruleHits).toContain('hits')
+    expect(res.data.record.id).toBe(5)
   })
 })
 

@@ -17,19 +17,73 @@
         message="从首页「最近记录」的「查看轨迹」链接进入，或在此输入 recordId 后加载。"
       />
 
-      <!-- 摘要头（仅展示性信息，失败降级为仅轨迹） -->
-      <div v-if="recordId && verifyResult" class="mb-4 p-3 border rounded">
-        <div>recordId: <b>{{ recordId }}</b></div>
-        <div>verdict: <b :class="verdictClass">{{ verdictLabel }}</b></div>
-        <div v-if="verifyResult.score !== undefined">score: {{ verifyResult.score }}</div>
-        <div v-if="verifyResult.checkedAt">checkedAt: {{ verifyResult.checkedAt }}</div>
-        <!-- 拒绝申诉引导（TASK-237）：verdict=2 拒绝 → 一键带参跳 /verdict 查看判定明细并申诉 -->
-        <a-alert v-if="verifyResult.verdict === 2" type="warning" show-icon class="mt-2">
-          <template #message>
-            未通过校验？<a class="text-blue-600 underline" @click="goAppeal">点击查看反作弊判定明细并提交申诉</a>
+      <template v-if="recordId">
+        <RecordFlowSteps v-if="verifyResult || detail" :steps="recordFlowSteps" />
+
+        <!-- 运动判定与榜单贡献是两个独立事实，分开展示，避免把“通过”误读成“已入榜” -->
+        <a-card size="small" title="运动判定" class="mb-4">
+          <template #extra>
+            <router-link :to="{ path: '/verdict', query: { id: recordId } }" class="text-blue-600 text-sm hover:underline">
+              查看申诉与终判
+            </router-link>
           </template>
-        </a-alert>
-      </div>
+          <template v-if="verifyResult">
+            <div class="flex flex-wrap items-center gap-2">
+              <a-tag :color="verdictColor">{{ verdictLabel }}</a-tag>
+              <span class="text-xs text-gray-500">记录 #{{ verifyResult.recordId }}</span>
+              <span v-if="verifyResult.score != null" class="text-xs text-gray-500">评分 {{ verifyResult.score }}</span>
+              <span v-if="verifyResult.checkedAt" class="text-xs text-gray-500">
+                判定时间 {{ verifyResult.checkedAt.replace('T', ' ').slice(0, 19) }}
+              </span>
+            </div>
+            <p v-if="overturned" class="mt-2 text-sm text-green-700">
+              初判为“未通过”，经申诉终审已改判通过；以下保留初判原因，便于核对。
+            </p>
+            <div v-if="decisionReasons.length" class="mt-3">
+              <div class="text-sm font-medium mb-1">{{ overturned ? '初判未通过的原因' : '判定原因' }}</div>
+              <ul class="space-y-2">
+                <li v-for="reason in decisionReasons" :key="`${reason.rule}-${reason.level}`" class="text-sm">
+                  <span class="font-medium">{{ reason.title }}</span>
+                  <span v-if="reason.occurrences > 1" class="text-xs text-gray-500">（{{ reason.occurrences }} 处）</span>
+                  <div class="text-gray-600">{{ reason.detail }}</div>
+                </li>
+              </ul>
+            </div>
+            <p v-else-if="verifyResult.verdict === 1 && !overturned" class="mt-3 text-sm text-green-700">
+              未发现导致拒绝的判定原因。
+            </p>
+            <a-alert v-if="verifyResult.verdict === 2" type="warning" show-icon class="mt-3">
+              <template #message>
+                未通过校验？<a class="text-blue-600 underline" @click="goAppeal">查看判定原因并提交申诉</a>
+              </template>
+            </a-alert>
+          </template>
+          <a-alert v-else type="warning" message="运动判定暂不可查，请稍后重新查询。" />
+        </a-card>
+
+        <a-card size="small" title="榜单贡献" class="mb-4">
+          <template #extra>
+            <a-button size="small" :loading="detailRefreshing" @click="refreshLifecycle">重新查询</a-button>
+          </template>
+          <template v-if="contribution">
+            <div class="flex flex-wrap items-center gap-2">
+              <a-tag :color="contributionTagColor(contribution.state)">{{ contribution.label }}</a-tag>
+              <span class="text-sm text-gray-700">{{ contribution.message }}</span>
+            </div>
+            <p v-if="contribution.distance != null" class="mt-2 text-sm text-gray-600">
+              贡献里程：{{ Number(contribution.distance).toFixed(2) }} km
+            </p>
+            <p v-if="contribution.settledAt" class="text-sm text-gray-600">
+              结算时间：{{ contribution.settledAt.replace('T', ' ').slice(0, 19) }}
+            </p>
+            <p v-if="contribution.retryable" class="mt-1 text-xs text-gray-500">
+              榜单状态可能仍在同步，可稍后点击“重新查询”。
+            </p>
+          </template>
+          <a-alert v-else-if="detailRefreshing || loading" type="info" message="正在查询榜单贡献…" />
+          <a-alert v-else type="warning" message="榜单贡献暂不可查，请稍后重试。" />
+        </a-card>
+      </template>
       <a-alert v-if="summaryDegraded" type="warning" class="mb-4" message="记录摘要不可用（仅展示轨迹）。" />
 
       <!-- 运动指标卡片（TASK-245 B22）：类型/里程/时长/配速 + 可见性原地切换（仅本人可编辑） -->
@@ -342,20 +396,23 @@
         </p>
       </div>
 
-      <div v-if="segmentEfforts.length" class="mt-4">
-        <div class="mb-1 text-sm font-medium">赛段匹配预览</div>
-        <div
-          v-for="e in segmentEfforts"
-          :key="e.segmentId"
-          class="flex flex-wrap items-center gap-2 border border-gray-200 rounded p-2 mb-2"
-        >
-          <span class="font-medium">{{ e.segmentName || `赛段 #${e.segmentId}` }}</span>
-          <span class="text-gray-600">完赛耗时 {{ formatElapsed(e.elapsedSeconds) }}</span>
-          <span class="text-gray-600">均速 {{ formatAvgSpeed(e.avgSpeed) }}</span>
-          <a-button size="small" type="link" @click="openSegmentBoard(e)">查看历史上报</a-button>
+      <!-- D 的独立赛段成绩组件接入位；A 不修改其内部实现，现有预览作为过渡内容保留。 -->
+      <RecordSegmentEffortSlot v-if="recordId" :record-id="recordId" :points="points">
+        <div v-if="segmentEfforts.length" class="mt-4">
+          <div class="mb-1 text-sm font-medium">赛段匹配预览</div>
+          <div
+            v-for="e in segmentEfforts"
+            :key="e.segmentId"
+            class="flex flex-wrap items-center gap-2 border border-gray-200 rounded p-2 mb-2"
+          >
+            <span class="font-medium">{{ e.segmentName || `赛段 #${e.segmentId}` }}</span>
+            <span class="text-gray-600">完赛耗时 {{ formatElapsed(e.elapsedSeconds) }}</span>
+            <span class="text-gray-600">均速 {{ formatAvgSpeed(e.avgSpeed) }}</span>
+            <a-button size="small" type="link" @click="openSegmentBoard(e)">查看历史上报</a-button>
+          </div>
+          <p class="text-xs text-gray-500">预览仅供参考，赛段上报已暂停。</p>
         </div>
-        <p class="text-xs text-gray-500">预览仅供参考，赛段上报已暂停。</p>
-      </div>
+      </RecordSegmentEffortSlot>
     </a-card>
 
     <a-modal v-model:open="segmentBoardOpen" :title="boardTitle" :footer="null">
@@ -386,6 +443,8 @@
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router/auto'
 import { message } from 'ant-design-vue'
+import RecordFlowSteps from '@/components/RecordFlowSteps.vue'
+import RecordSegmentEffortSlot from '@/components/RecordSegmentEffortSlot.vue'
 import {
   getRecordPoints,
   getVerifyResult,
@@ -400,6 +459,7 @@ import {
   getTrackComparison,
   type TrackPointDTO,
   type VerificationResultDTO,
+  type RecordAppealDTO,
   type LikeDTO,
   type RecordDetailDTO,
   type RecordSplitsDTO,
@@ -412,6 +472,7 @@ import { generateGpx } from '@/utils/gpx'
 import { computePaceSeries, formatPace, isDrawablePace } from '@/utils/pace'
 import { computeKilometerSplits } from '@/utils/splits'
 import { formatInstantPace, formatPlaybackClock, getPointAtProgress } from '@/utils/track-playback'
+import { buildRecordFlow, verdictLabel as formatVerdictLabel } from '@/utils/record-flow'
 import { hasAccessToken } from '@/utils/token'
 
 const route = useRoute()
@@ -427,8 +488,10 @@ const permError = ref(false)
 
 // ===== 运动指标与可见性（TASK-245 B22/B29）=====
 const detail = ref<RecordDetailDTO | null>(null)
+const appeal = ref<RecordAppealDTO | null>(null)
 const visUpdating = ref(false)
 const visError = ref('')
+const detailRefreshing = ref(false)
 /** 可见性中文名（供回读展示与下拉选项文本复用） */
 const visibilityOptions = [
   { value: 0, label: '公开' },
@@ -474,12 +537,21 @@ const paceLabel = computed(() => {
 
 /** 加载详情 + 并发拉取判定/点赞态（与 TASK-236 同 Side-effect 组织） */
 async function loadDetail() {
+  detailRefreshing.value = true
   try {
     const res = await getRecordDetail(recordId.value)
     detail.value = res.data
+    if (res.data.verificationResult) {
+      verifyResult.value = res.data.verificationResult
+      summaryDegraded.value = false
+    }
+    appeal.value = res.data.appeal || null
   } catch (e: any) {
     // 详情失败仅降级为「仅展示轨迹」（归属 403 已由 permError 兜底，不重复展示）
     detail.value = null
+    appeal.value = null
+  } finally {
+    detailRefreshing.value = false
   }
 }
 
@@ -493,6 +565,8 @@ async function onVisibilityChange(value: number) {
   try {
     const res = await updateRecordVisibility(recordId.value, value)
     detail.value = res.data
+    // 可见性改为私密/好友后，重新读取贡献账本以展示“已撤回”（或撤回处理中）。
+    await loadDetail()
   } catch (e: any) {
     detail.value.visibility = prev
     visError.value =
@@ -535,17 +609,31 @@ const PAD = 16
 
 const permErrorMsg = '无权查看该记录轨迹（服务端归属校验为权威，前端不绕过、不做本地身份判断）。'
 
-const verdictLabel = computed(() => {
+const verdictLabel = computed(() => formatVerdictLabel(verifyResult.value?.verdict))
+const verdictColor = computed(() => {
   const v = verifyResult.value?.verdict
-  if (v === 0) return '0 - VERIFYING (校验中)'
-  if (v === 1) return '1 - PASSED (通过)'
-  if (v === 2) return '2 - REJECTED (拒绝)'
-  return String(v)
+  return v === 1 ? 'green' : v === 2 ? 'red' : 'blue'
 })
-const verdictClass = computed(() => {
-  const v = verifyResult.value?.verdict
-  return v === 1 ? 'text-green-600' : v === 2 ? 'text-red-600' : 'text-blue-600'
-})
+const contribution = computed(() => detail.value?.leaderboardContribution || null)
+const decisionReasons = computed(() => verifyResult.value?.decisionReasons || [])
+const overturned = computed(() => verifyResult.value?.initialVerdict === 2 && verifyResult.value?.verdict === 1)
+const recordFlowSteps = computed(() => buildRecordFlow({
+  verdict: verifyResult.value?.verdict,
+  initialVerdict: verifyResult.value?.initialVerdict,
+  appealStatus: appeal.value?.status,
+  contributionState: contribution.value?.state,
+}))
+
+function contributionTagColor(state: string): string {
+  if (state === 'CREDITED') return 'green'
+  if (state === 'PENDING_CREDIT' || state === 'WITHDRAWING') return 'blue'
+  if (state === 'WITHDRAWN' || state === 'UNAVAILABLE') return 'red'
+  return 'default'
+}
+
+async function refreshLifecycle() {
+  await loadDetail()
+}
 
 /** 拒绝申诉引导（TASK-237）：一键带参跳转 /verdict（与首页操作列同范式，query.id 供 verdict 页装载） */
 function goAppeal() {

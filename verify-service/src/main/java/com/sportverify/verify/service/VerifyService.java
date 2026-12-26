@@ -13,6 +13,7 @@ import com.sportverify.api.record.dto.TrackPointDTO;
 import com.sportverify.api.verify.AppealStatus;
 import com.sportverify.api.verify.Verdict;
 import com.sportverify.api.verify.dto.AppealCreateDTO;
+import com.sportverify.api.verify.dto.AppealCaseDTO;
 import com.sportverify.api.verify.dto.AppealDTO;
 import com.sportverify.api.verify.dto.AppealReviewDTO;
 import com.sportverify.api.verify.dto.VerificationResultDTO;
@@ -193,6 +194,36 @@ public class VerifyService {
             return dto;
         }
         BeanUtils.copyProperties(row, dto);
+        if (dto.getInitialVerdict() == null) {
+            dto.setInitialVerdict(extractInitialVerdict(row.getRuleHits(), row.getVerdict()));
+        }
+        dto.setDecisionReasons(DecisionReasonTranslator.translate(row.getRuleHits(), objectMapper));
+        return dto;
+    }
+
+    /** 按记录查询持久化的申诉单；无申诉返回 null（供记录所有者视图与幂等建单使用）。 */
+    public AppealDTO getAppealByRecordId(Long recordId) {
+        Appeal appeal = appealMapper.selectOne(new LambdaQueryWrapper<Appeal>()
+                .eq(Appeal::getRecordId, recordId));
+        return appeal == null ? null : toDto(appeal);
+    }
+
+    /**
+     * 管理员申诉案件详情：在同一份响应里返回申诉、含原始 ruleHits 的初判视图与记录摘要。
+     * 仅由网关 ADMIN 治理面调用；终判仍走原 review 接口。
+     */
+    public AppealCaseDTO getAppealCase(Long appealId) {
+        Appeal appeal = requireAppeal(appealId);
+        AppealCaseDTO dto = new AppealCaseDTO();
+        dto.setAppeal(toDto(appeal));
+        dto.setVerification(getVerificationResult(appeal.getRecordId()));
+        try {
+            dto.setRecord(requireRecord(appeal.getRecordId()));
+        } catch (RuntimeException e) {
+            // 记录摘要读失败不遮蔽已持久化的初判证据与用户申诉理由；终判时仍会强制校验记录状态。
+            log.warn("管理员案件详情读取记录摘要失败：appealId={}, recordId={}",
+                    appealId, appeal.getRecordId(), e);
+        }
         return dto;
     }
 
@@ -261,6 +292,7 @@ public class VerifyService {
                     appeal.setStatus(targetStatus);
                     appeal.setOperator(dto.getOperator());
                     appeal.setRecheckResult(dto.getRecheckResult());
+                    appeal.setReviewedAt(LocalDateTime.now());
                     applyAppealVerdict(appeal, record, recordTarget);
                     return toDto(appeal);
                 }
@@ -361,5 +393,26 @@ public class VerifyService {
         AppealDTO dto = new AppealDTO();
         BeanUtils.copyProperties(appeal, dto);
         return dto;
+    }
+
+    /**
+     * 历史数据可能没有独立的 initial_verdict：优先读证据 JSON 中保留的初判 verdict，
+     * 再回退到当前 verdict。这样改判通过后的初判原因仍然完整。
+     */
+    private Integer extractInitialVerdict(String ruleHits, Integer fallback) {
+        if (ruleHits != null && !ruleHits.isBlank()) {
+            try {
+                String raw = objectMapper.readTree(ruleHits).path("verdict").asText("");
+                if ("PASSED".equalsIgnoreCase(raw)) {
+                    return Verdict.PASSED.getCode();
+                }
+                if ("REJECTED".equalsIgnoreCase(raw)) {
+                    return Verdict.REJECTED.getCode();
+                }
+            } catch (Exception ignored) {
+                // 损坏/旧版证据不阻断判定查询，按当前结论回退。
+            }
+        }
+        return fallback;
     }
 }

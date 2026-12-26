@@ -1,6 +1,7 @@
 package com.sportverify.verify.controller;
 
 import com.sportverify.api.verify.dto.AppealDTO;
+import com.sportverify.api.verify.dto.AppealCaseDTO;
 import com.sportverify.api.verify.dto.AppealReviewDTO;
 import com.sportverify.common.result.Result;
 import com.sportverify.verify.entity.VerifyEventOutbox;
@@ -76,6 +77,19 @@ class VerifyControllerTest {
         assertEquals(0, out.getCode());
         assertEquals(appeal, out.getData());
         verify(verifyService).reviewAppeal(9L, dto);
+    }
+
+    /** 待审列表点击案件：返回含初判证据/申诉/记录的同屏 DTO。 */
+    @Test
+    void caseDetail_delegates() {
+        AppealCaseDTO appealCase = new AppealCaseDTO();
+        when(verifyService.getAppealCase(9L)).thenReturn(appealCase);
+
+        Result<AppealCaseDTO> out = controller.caseDetail(9L);
+
+        assertEquals(0, out.getCode());
+        assertEquals(appealCase, out.getData());
+        verify(verifyService).getAppealCase(9L);
     }
 
     /** E22（TASK-256）：终判缺 pass → @Valid 校验 400（漏传不再静默默认维持拒绝） */

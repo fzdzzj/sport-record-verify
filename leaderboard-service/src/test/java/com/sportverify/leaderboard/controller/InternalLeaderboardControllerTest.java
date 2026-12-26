@@ -1,7 +1,9 @@
 package com.sportverify.leaderboard.controller;
 
 import com.sportverify.api.record.dto.LeaderboardDTO;
+import com.sportverify.api.leaderboard.dto.LeaderboardContributionDTO;
 import com.sportverify.common.result.Result;
+import com.sportverify.leaderboard.entity.LeaderboardContribution;
 import com.sportverify.leaderboard.service.LeaderboardService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -16,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -83,6 +86,32 @@ class InternalLeaderboardControllerTest {
                 .when(leaderboardService).rollbackOnRejected(100L);
 
         assertThrows(IllegalStateException.class, () -> controller.rollbackContribution(100L));
+    }
+
+    /** 贡献账本只读接口：有账本行时映射原始状态，无行时 data=null。 */
+    @Test
+    void contribution_returnsLedgerRowOrNull() {
+        LeaderboardContribution row = new LeaderboardContribution();
+        row.setRecordId(100L);
+        row.setUserId(7L);
+        row.setDistance(new BigDecimal("5.50"));
+        row.setStatus(1);
+        when(leaderboardService.getContribution(100L)).thenReturn(row);
+
+        Result<LeaderboardContributionDTO> result = controller.getContribution(100L);
+
+        assertEquals(0, result.getCode());
+        assertEquals(100L, result.getData().getRecordId());
+        assertEquals(7L, result.getData().getUserId());
+        assertEquals(1, result.getData().getStatus());
+        assertTrue(result.getData().getDistance().compareTo(new BigDecimal("5.50")) == 0);
+
+        when(leaderboardService.getContribution(101L)).thenReturn(null);
+        Result<LeaderboardContributionDTO> absent = controller.getContribution(101L);
+        assertEquals(0, absent.getCode());
+        assertNull(absent.getData());
+        verify(leaderboardService).getContribution(100L);
+        verify(leaderboardService).getContribution(101L);
     }
 
     /** 既有查询端点回归：GET /leaderboard 原样透传 type/userId/size（本次改动不得影响读路径） */

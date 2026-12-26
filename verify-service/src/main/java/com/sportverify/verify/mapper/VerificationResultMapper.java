@@ -20,7 +20,8 @@ public interface VerificationResultMapper extends BaseMapper<VerificationResult>
     int initVerifying(@Param("recordId") Long recordId);
 
     /** 首个终判获胜，后续重试不能覆盖初判证据。 */
-    @Update("UPDATE verification_result SET verdict = #{verdict}, score = #{score}, " +
+    @Update("UPDATE verification_result SET verdict = #{verdict}, " +
+            "initial_verdict = COALESCE(initial_verdict, #{verdict}), score = #{score}, " +
             "verified_distance_km = #{verifiedDistanceKm}, verified_duration_seconds = #{verifiedDurationSeconds}, " +
             "valid_coverage_ratio = #{validCoverageRatio}, rule_hits = #{ruleHits}, checked_at = #{checkedAt} " +
             "WHERE record_id = #{recordId} AND verdict = 0")
