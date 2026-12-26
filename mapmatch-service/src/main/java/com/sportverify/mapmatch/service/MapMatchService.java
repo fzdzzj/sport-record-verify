@@ -13,9 +13,12 @@ import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 
 /**
  * 道路拓扑匹配服务（最近边投影 + 偏离度计算，见 ADR-0006）。
@@ -46,6 +49,13 @@ import java.util.Map;
 @Service
 @RequiredArgsConstructor
 public class MapMatchService {
+    /** 当前 REPEATABLE_READ 快照标识（O(1) 无表扫描）：任何 DDL/DML 提交都会推进快照。 */
+    private static final String ROAD_DB_SNAPSHOT_SQL =
+            "SELECT pg_current_snapshot()::text";
+
+    /** 跨快照并发窗口保留上限：兼容换表切换瞬间仍在进行的在途事务快照。 */
+    private static final int MAX_CACHED_SNAPSHOTS = 8;
+
     /** 探测新元数据表是否存在：旧库没有该表时不能让 REPEATABLE_READ 只读事务因缺表而中止。 */
     private static final String ROAD_DATASET_METADATA_REGCLASS_SQL =
             "SELECT to_regclass('road_dataset_metadata')::text";
@@ -100,6 +110,18 @@ public class MapMatchService {
 
     /** 匹配算法参数（Nacos 可配，见 {@link MatchProperties}） */
     private final MatchProperties props;
+
+    /** 按 DB 快照键控的路网身份单飞缓存（防并发击穿，任意换表/增删改/旧脚本重导后自动失效）。 */
+    private final Object roadDatasetCacheLock = new Object();
+
+    private final Map<String, CompletableFuture<RoadDataset>> roadDatasetBySnapshot =
+            new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(
+                        Map.Entry<String, CompletableFuture<RoadDataset>> eldest) {
+                    return size() > MAX_CACHED_SNAPSHOTS;
+                }
+            };
 
     /**
      * 对轨迹做路网匹配并计算偏离指标。
@@ -171,7 +193,66 @@ public class MapMatchService {
     }
 
     /**
-     * 读取当前路网身份：以同一 REPEATABLE_READ 快照内的 live road_edge 实际摘要为权威。
+     * 启动后异步预热路网身份缓存，使首个匹配请求也无需承担全表摘要开销。
+     */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public void warmUpRoadDataset() {
+        resolveRoadDataset();
+    }
+
+    /**
+     * 读取当前路网身份：以 PostgreSQL {@code pg_current_snapshot()} 为 O(1) 缓存守卫，
+     * 同一已提交快照内直接命中内存缓存（零全表扫描与排序临时文件）；任一 DDL/DML
+     * （含旧脚本换表重导、同边数改几何、直接增删边）均会推进快照并触发单飞重算。
+     */
+    private RoadDataset resolveRoadDataset() {
+        String snapshot = jdbcTemplate.queryForObject(ROAD_DB_SNAPSHOT_SQL, String.class);
+        if (snapshot == null || snapshot.isBlank()) {
+            // 纯 Mockito 单测未打桩快照函数时退回直算路径，保持原有测试契约。
+            return resolveRoadDatasetFromDb();
+        }
+        CompletableFuture<RoadDataset> existing;
+        CompletableFuture<RoadDataset> owned = null;
+        synchronized (roadDatasetCacheLock) {
+            existing = roadDatasetBySnapshot.get(snapshot);
+            if (existing == null) {
+                owned = new CompletableFuture<>();
+                roadDatasetBySnapshot.put(snapshot, owned);
+            }
+        }
+        if (existing != null) {
+            return awaitRoadDataset(existing);
+        }
+        try {
+            RoadDataset resolved = resolveRoadDatasetFromDb();
+            owned.complete(resolved);
+            return resolved;
+        } catch (RuntimeException ex) {
+            synchronized (roadDatasetCacheLock) {
+                roadDatasetBySnapshot.remove(snapshot, owned);
+            }
+            owned.completeExceptionally(ex);
+            throw ex;
+        }
+    }
+
+    private static RoadDataset awaitRoadDataset(CompletableFuture<RoadDataset> future) {
+        try {
+            return future.get();
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("等待路网身份解析被中断", ex);
+        } catch (ExecutionException ex) {
+            Throwable cause = ex.getCause();
+            if (cause instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            throw new IllegalStateException("等待路网身份解析失败", cause);
+        }
+    }
+
+    /**
+     * 从同一 REPEATABLE_READ 快照内直算路网身份：以 live road_edge 实际摘要为权威。
      *
      * <p>新版导入会在同一事务原子切换 road_edge 与 road_dataset_metadata，并写
      * {@code sports-dataset:<实际ID>} 注释；旧版导入只原子切换 road_edge 并写旧格式
@@ -180,7 +261,7 @@ public class MapMatchService {
      * 元数据；否则以实际摘要作为 roadDatasetId，并从当前表注释兼容读取 source 与旧字段镜像。
      * 绝不把旧注释里的源哈希或过期的 metadata ID 当作实际 ID。</p>
      */
-    private RoadDataset resolveRoadDataset() {
+    private RoadDataset resolveRoadDatasetFromDb() {
         String actualId = jdbcTemplate.queryForObject(CANONICAL_ROAD_DATASET_ID_SQL, String.class);
         String metadataTable = jdbcTemplate.queryForObject(ROAD_DATASET_METADATA_REGCLASS_SQL, String.class);
         RoadDatasetIdentity.Metadata metadata = null;

@@ -12,15 +12,21 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 /**
@@ -236,5 +242,117 @@ class MapMatchServiceRoadDatasetTest {
         assertThat(result.getRoadDatasetId()).isEqualTo(OLD_ACTUAL_ID);
         assertThat(result.getSourceOsmSha256()).isNull();
         assertThat(result.getRoadDatasetVersion()).isEqualTo(OLD_ACTUAL_ID);
+    }
+
+    @Test
+    void 同一快照重复匹配_命中缓存不重复执行全表摘要() {
+        when(jdbcTemplate.queryForObject(contains("pg_current_snapshot"), eq(String.class)))
+                .thenReturn("750:750:");
+        when(jdbcTemplate.queryForObject(contains("to_regclass('road_dataset_metadata')"), eq(String.class)))
+                .thenReturn("road_dataset_metadata");
+        Map<String, Object> row = new HashMap<>();
+        row.put("road_dataset_id", ACTUAL_ID);
+        row.put("source_osm_sha256", SOURCE_SHA);
+        when(jdbcTemplate.queryForList(contains("FROM road_dataset_metadata"))).thenReturn(List.of(row));
+        when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
+                .thenReturn("sports-dataset:" + ACTUAL_ID);
+        stubActualId(ACTUAL_ID);
+        stubCandidates();
+
+        for (int i = 0; i < 5; i++) {
+            MapMatchResultDTO result = service.match(request(10));
+            assertThat(result.getRoadDatasetId()).isEqualTo(ACTUAL_ID);
+            assertThat(result.getSourceOsmSha256()).isEqualTo(SOURCE_SHA);
+        }
+
+        verify(jdbcTemplate, times(5)).queryForObject(contains("pg_current_snapshot"), eq(String.class));
+        verify(jdbcTemplate, times(1)).queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class));
+    }
+
+    @Test
+    void 快照推进后旧脚本重导或改边_立即失效并重算最新实际ID() {
+        when(jdbcTemplate.queryForObject(contains("pg_current_snapshot"), eq(String.class)))
+                .thenReturn("750:750:", "751:751:");
+        when(jdbcTemplate.queryForObject(contains("to_regclass('road_dataset_metadata')"), eq(String.class)))
+                .thenReturn("road_dataset_metadata");
+        Map<String, Object> row = new HashMap<>();
+        row.put("road_dataset_id", ACTUAL_ID);
+        row.put("source_osm_sha256", SOURCE_SHA);
+        when(jdbcTemplate.queryForList(contains("FROM road_dataset_metadata"))).thenReturn(List.of(row));
+        when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
+                .thenReturn("sports-dataset:" + ACTUAL_ID, "sports-dataset:sha256:" + SOURCE_SHA);
+        when(jdbcTemplate.queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class)))
+                .thenReturn(ACTUAL_ID, OLD_ACTUAL_ID);
+        stubCandidates();
+
+        MapMatchResultDTO first = service.match(request(10));
+        MapMatchResultDTO second = service.match(request(10));
+
+        assertThat(first.getRoadDatasetId()).isEqualTo(ACTUAL_ID);
+        assertThat(first.getRoadDatasetVersion()).isEqualTo(ACTUAL_ID);
+        assertThat(second.getRoadDatasetId()).isEqualTo(OLD_ACTUAL_ID);
+        assertThat(second.getSourceOsmSha256()).isEqualTo(SOURCE_SHA);
+        assertThat(second.getRoadDatasetVersion()).isEqualTo("sha256:" + SOURCE_SHA);
+        verify(jdbcTemplate, times(2)).queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class));
+    }
+
+    @Test
+    void 同快照并发冷启动_单飞合并只执行一次摘要SQL() throws Exception {
+        when(jdbcTemplate.queryForObject(contains("pg_current_snapshot"), eq(String.class)))
+                .thenReturn("760:760:");
+        stubNoMetadataTable();
+        when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
+                .thenReturn("sports-dataset:sha256:" + SOURCE_SHA);
+        AtomicInteger digestCalls = new AtomicInteger();
+        when(jdbcTemplate.queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class)))
+                .thenAnswer(inv -> {
+                    digestCalls.incrementAndGet();
+                    Thread.sleep(50);
+                    return ACTUAL_ID;
+                });
+        stubCandidates();
+
+        int threads = 12;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            List<Future<MapMatchResultDTO>> futures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                futures.add(pool.submit(() -> {
+                    ready.countDown();
+                    start.await();
+                    return service.match(request(10));
+                }));
+            }
+            ready.await();
+            start.countDown();
+            for (Future<MapMatchResultDTO> f : futures) {
+                assertThat(f.get().getRoadDatasetId()).isEqualTo(ACTUAL_ID);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(digestCalls.get()).isEqualTo(1);
+    }
+
+    @Test
+    void 摘要查询异常不污染缓存_下次请求正常重试恢复() {
+        when(jdbcTemplate.queryForObject(contains("pg_current_snapshot"), eq(String.class)))
+                .thenReturn("770:770:");
+        stubNoMetadataTable();
+        when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
+                .thenReturn("sports-dataset:sha256:" + SOURCE_SHA);
+        when(jdbcTemplate.queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class)))
+                .thenThrow(new RuntimeException("transient timeout"))
+                .thenReturn(ACTUAL_ID);
+        stubCandidates();
+
+        assertThatThrownBy(() -> service.match(request(10)))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("transient timeout");
+
+        MapMatchResultDTO recovered = service.match(request(10));
+        assertThat(recovered.getRoadDatasetId()).isEqualTo(ACTUAL_ID);
     }
 }
