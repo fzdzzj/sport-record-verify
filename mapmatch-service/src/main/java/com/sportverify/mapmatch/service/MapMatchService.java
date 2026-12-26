@@ -49,12 +49,57 @@ import java.util.concurrent.ExecutionException;
 @Service
 @RequiredArgsConstructor
 public class MapMatchService {
-    /** 当前 REPEATABLE_READ 快照标识（O(1) 无表扫描）：任何 DDL/DML 提交都会推进快照。 */
-    private static final String ROAD_DB_SNAPSHOT_SQL =
-            "SELECT pg_current_snapshot()::text";
+    /**
+     * 事务起手在首次快照前锁住当前 {@code road_edge}（{@code LOCK TABLE} 为实用语句，不提前取事务快照）：
+     * 若并发导入刚执行 {@code RENAME} 尚未提交，读请求先阻塞到提交后再解析新表 OID 并取
+     * {@code REPEATABLE READ} 快照；持锁贯穿全事务，确保多块预筛与路网身份同属一版路网。
+     */
+    private static final String LOCK_ROAD_EDGE_SQL =
+            "LOCK TABLE road_edge IN ACCESS SHARE MODE";
 
-    /** 跨快照并发窗口保留上限：兼容换表切换瞬间仍在进行的在途事务快照。 */
-    private static final int MAX_CACHED_SNAPSHOTS = 8;
+    /**
+     * O(1) 路网状态指纹（零全表扫描）：仅追踪 {@code road_edge} 的表 OID、relfilenode、
+     * {@code pg_class.xmin}、表注释及其 {@code xmin}、触发器/守卫存在性与路网单表变更统计，
+     * 不受同库无关表（如 segment）或同实例其他数据库写入的影响。
+     */
+    private static final String ROAD_EDGE_STATE_SQL =
+            "SELECT c.oid::bigint AS rel_oid, "
+                    + "pg_relation_filenode(c.oid)::bigint AS rel_filenode, "
+                    + "c.xmin::text AS rel_xmin, "
+                    + "COALESCE(d.xmin::text, '') AS comment_xmin, "
+                    + "COALESCE(d.description, '') AS table_comment, "
+                    + "pg_stat_get_tuples_inserted(c.oid) AS tup_ins, "
+                    + "pg_stat_get_tuples_updated(c.oid) AS tup_upd, "
+                    + "pg_stat_get_tuples_deleted(c.oid) AS tup_del, "
+                    + "COALESCE(pg_stat_get_db_stat_reset_time(db.oid)::text, '') AS stat_reset_time, "
+                    + "EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = c.oid "
+                    + "AND NOT t.tgisinternal AND t.tgname = 'road_edge_revision_trg') AS has_revision_trigger, "
+                    + "to_regclass('road_dataset_metadata')::text AS metadata_rel, "
+                    + "to_regclass('road_dataset_guard')::text AS guard_rel "
+                    + "FROM pg_class c "
+                    + "CROSS JOIN (SELECT oid FROM pg_database WHERE datname = current_database()) db "
+                    + "LEFT JOIN pg_description d ON d.objoid = c.oid "
+                    + "AND d.classoid = 'pg_class'::regclass AND d.objsubid = 0 "
+                    + "WHERE c.oid = 'road_edge'::regclass";
+
+    /** MVCC 同步路网修订号（仅当 guard 表与 road_edge 语句触发器同时在位时查询；MAX 防止空表抛异常）。 */
+    private static final String ROAD_DATASET_GUARD_SQL =
+            "SELECT MAX(revision) FROM road_dataset_guard WHERE singleton";
+
+    /** O(1) 元数据表状态指纹（表 OID/xmin 与单行 xmin/字段），仅在元数据表存在时查询。 */
+    private static final String ROAD_DATASET_METADATA_STATE_SQL =
+            "SELECT c.oid::bigint AS meta_oid, "
+                    + "c.xmin::text AS meta_xmin, "
+                    + "COALESCE(m.xmin::text, '') AS row_xmin, "
+                    + "COALESCE(m.road_dataset_id, '') AS road_dataset_id, "
+                    + "COALESCE(m.source_osm_sha256, '') AS source_osm_sha256 "
+                    + "FROM pg_class c "
+                    + "LEFT JOIN (SELECT xmin::text AS xmin, road_dataset_id, source_osm_sha256 "
+                    + "FROM road_dataset_metadata LIMIT 1) m ON TRUE "
+                    + "WHERE c.oid = 'road_dataset_metadata'::regclass";
+
+    /** 跨版本并发窗口保留上限：兼容换表切换瞬间仍在进行的在途事务。 */
+    private static final int MAX_CACHED_STATES = 8;
 
     /** 探测新元数据表是否存在：旧库没有该表时不能让 REPEATABLE_READ 只读事务因缺表而中止。 */
     private static final String ROAD_DATASET_METADATA_REGCLASS_SQL =
@@ -111,15 +156,15 @@ public class MapMatchService {
     /** 匹配算法参数（Nacos 可配，见 {@link MatchProperties}） */
     private final MatchProperties props;
 
-    /** 按 DB 快照键控的路网身份单飞缓存（防并发击穿，任意换表/增删改/旧脚本重导后自动失效）。 */
+    /** 按路网状态指纹键控的路网身份单飞缓存（仅在路网自身/注释/元数据变化时失效）。 */
     private final Object roadDatasetCacheLock = new Object();
 
-    private final Map<String, CompletableFuture<RoadDataset>> roadDatasetBySnapshot =
+    private final Map<RoadDatasetStateKey, CompletableFuture<RoadDataset>> roadDatasetByState =
             new LinkedHashMap<>(16, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(
-                        Map.Entry<String, CompletableFuture<RoadDataset>> eldest) {
-                    return size() > MAX_CACHED_SNAPSHOTS;
+                        Map.Entry<RoadDatasetStateKey, CompletableFuture<RoadDataset>> eldest) {
+                    return size() > MAX_CACHED_STATES;
                 }
             };
 
@@ -138,6 +183,8 @@ public class MapMatchService {
             return new MapMatchResultDTO(0, 0, 0, 0, 0, 0);
         }
 
+        lockRoadEdge();
+        RoadDataset dataset = resolveRoadDataset();
         List<MapMatchPointDTO> sampled = thin(raw, props.getMaxSampledPoints());
 
         // 轨迹级预筛 + 逐点垂距：按点序分块，每块一次 bbox 预筛取回候选边，块内各点在 Java 侧
@@ -167,7 +214,6 @@ public class MapMatchService {
         }
 
         int n = sampled.size();
-        RoadDataset dataset = resolveRoadDataset();
         MapMatchResultDTO result = new MapMatchResultDTO(
                 (double) matched / n,
                 (double) (n - matched) / n,
@@ -193,31 +239,73 @@ public class MapMatchService {
     }
 
     /**
+     * 路网O(1)缓存守卫状态键：封装 road_edge 与元数据/注释/守卫版本指纹。
+     *
+     * @param relOid          road_edge 表 OID
+     * @param relFilenode     road_edge 物理文件节点号
+     * @param relXmin         pg_class.xmin（捕获 RENAME 换表，含往返回原 OID）
+     * @param commentXmin     pg_description.xmin
+     * @param tableComment    road_edge 表注释文本
+     * @param guardRevision   同步 MVCC 守卫修订号（无触发器时为 null）
+     * @param tupIns          无触发器回退时的累计插入计数
+     * @param tupUpd          无触发器回退时的累计更新计数
+     * @param tupDel          无触发器回退时的累计删除计数
+     * @param statResetTime   无触发器回退时的统计重置时间戳
+     * @param metaOid         road_dataset_metadata 表 OID（缺表时为 0）
+     * @param metaXmin        road_dataset_metadata pg_class.xmin
+     * @param metaRowXmin     road_dataset_metadata 单行 xmin
+     * @param metaDatasetId   road_dataset_metadata.road_dataset_id
+     * @param metaSourceSha   road_dataset_metadata.source_osm_sha256
+     */
+    private record RoadDatasetStateKey(
+            long relOid,
+            long relFilenode,
+            String relXmin,
+            String commentXmin,
+            String tableComment,
+            Long guardRevision,
+            long tupIns,
+            long tupUpd,
+            long tupDel,
+            String statResetTime,
+            long metaOid,
+            String metaXmin,
+            String metaRowXmin,
+            String metaDatasetId,
+            String metaSourceSha) {
+    }
+
+    /**
      * 启动后异步预热路网身份缓存，使首个匹配请求也无需承担全表摘要开销。
      */
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public void warmUpRoadDataset() {
+        lockRoadEdge();
         resolveRoadDataset();
     }
 
+    private void lockRoadEdge() {
+        jdbcTemplate.execute(LOCK_ROAD_EDGE_SQL);
+    }
+
     /**
-     * 读取当前路网身份：以 PostgreSQL {@code pg_current_snapshot()} 为 O(1) 缓存守卫，
-     * 同一已提交快照内直接命中内存缓存（零全表扫描与排序临时文件）；任一 DDL/DML
-     * （含旧脚本换表重导、同边数改几何、直接增删边）均会推进快照并触发单飞重算。
+     * 读取当前路网身份：以 O(1) 路网专属状态指纹作缓存守卫，仅当 road_edge 本身
+     * （边数据、注释、换表、元数据）发生变化时失效并单飞重算，不受同库无关表或同实例
+     * 其他数据库写入干扰。
      */
     private RoadDataset resolveRoadDataset() {
-        String snapshot = jdbcTemplate.queryForObject(ROAD_DB_SNAPSHOT_SQL, String.class);
-        if (snapshot == null || snapshot.isBlank()) {
-            // 纯 Mockito 单测未打桩快照函数时退回直算路径，保持原有测试契约。
+        RoadDatasetStateKey stateKey = readRoadDatasetStateKey();
+        if (stateKey == null) {
+            // 纯 Mockito 单测未打桩状态查询时退回直算路径，保持原有测试契约。
             return resolveRoadDatasetFromDb();
         }
         CompletableFuture<RoadDataset> existing;
         CompletableFuture<RoadDataset> owned = null;
         synchronized (roadDatasetCacheLock) {
-            existing = roadDatasetBySnapshot.get(snapshot);
+            existing = roadDatasetByState.get(stateKey);
             if (existing == null) {
                 owned = new CompletableFuture<>();
-                roadDatasetBySnapshot.put(snapshot, owned);
+                roadDatasetByState.put(stateKey, owned);
             }
         }
         if (existing != null) {
@@ -229,11 +317,75 @@ public class MapMatchService {
             return resolved;
         } catch (RuntimeException ex) {
             synchronized (roadDatasetCacheLock) {
-                roadDatasetBySnapshot.remove(snapshot, owned);
+                roadDatasetByState.remove(stateKey, owned);
             }
             owned.completeExceptionally(ex);
             throw ex;
         }
+    }
+
+    private RoadDatasetStateKey readRoadDatasetStateKey() {
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(ROAD_EDGE_STATE_SQL);
+        if (rows == null || rows.isEmpty()) {
+            return null;
+        }
+        Map<String, Object> edge = rows.get(0);
+        boolean hasTrigger = asBoolean(edge.get("has_revision_trigger"));
+        String guardRel = asString(edge.get("guard_rel"));
+        Long guardRevision = null;
+        if (hasTrigger && guardRel != null && !guardRel.isBlank()) {
+            guardRevision = jdbcTemplate.queryForObject(ROAD_DATASET_GUARD_SQL, Long.class);
+        }
+        long tupIns = guardRevision == null ? asLong(edge.get("tup_ins")) : 0L;
+        long tupUpd = guardRevision == null ? asLong(edge.get("tup_upd")) : 0L;
+        long tupDel = guardRevision == null ? asLong(edge.get("tup_del")) : 0L;
+        String statResetTime = guardRevision == null ? nonNullString(edge.get("stat_reset_time")) : "";
+
+        long metaOid = 0L;
+        String metaXmin = "";
+        String metaRowXmin = "";
+        String metaDatasetId = "";
+        String metaSourceSha = "";
+        String metadataRel = asString(edge.get("metadata_rel"));
+        if (metadataRel != null && !metadataRel.isBlank()) {
+            List<Map<String, Object>> metaRows = jdbcTemplate.queryForList(ROAD_DATASET_METADATA_STATE_SQL);
+            if (metaRows != null && !metaRows.isEmpty()) {
+                Map<String, Object> meta = metaRows.get(0);
+                metaOid = asLong(meta.get("meta_oid"));
+                metaXmin = nonNullString(meta.get("meta_xmin"));
+                metaRowXmin = nonNullString(meta.get("row_xmin"));
+                metaDatasetId = nonNullString(meta.get("road_dataset_id"));
+                metaSourceSha = nonNullString(meta.get("source_osm_sha256"));
+            }
+        }
+        return new RoadDatasetStateKey(
+                asLong(edge.get("rel_oid")),
+                asLong(edge.get("rel_filenode")),
+                nonNullString(edge.get("rel_xmin")),
+                nonNullString(edge.get("comment_xmin")),
+                nonNullString(edge.get("table_comment")),
+                guardRevision,
+                tupIns,
+                tupUpd,
+                tupDel,
+                statResetTime,
+                metaOid,
+                metaXmin,
+                metaRowXmin,
+                metaDatasetId,
+                metaSourceSha);
+    }
+
+    private static long asLong(Object value) {
+        return value instanceof Number num ? num.longValue() : 0L;
+    }
+
+    private static boolean asBoolean(Object value) {
+        return value instanceof Boolean bool && bool;
+    }
+
+    private static String nonNullString(Object value) {
+        return value == null ? "" : value.toString();
     }
 
     private static RoadDataset awaitRoadDataset(CompletableFuture<RoadDataset> future) {
@@ -322,6 +474,7 @@ public class MapMatchService {
      * @param request 轨迹点（按时间升序；空轨迹返回空点集与全零指标，不报错）
      * @return 吸附点列与纠偏对比指标
      */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public TrackComparisonDTO compareTrack(final MapMatchRequestDTO request) {
         List<MapMatchPointDTO> raw =
                 request == null ? null : request.getPoints();
@@ -330,6 +483,7 @@ public class MapMatchService {
             return new TrackComparisonDTO(List.of(), 0, 0.0, 0.0, 0.0, 0.0, 0);
         }
 
+        lockRoadEdge();
         List<MapMatchPointDTO> sampled = thin(raw, props.getMaxSampledPoints());
         List<MapMatchPointDTO> snapped = new ArrayList<>(sampled.size());
         int matched = 0;

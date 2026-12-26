@@ -116,9 +116,17 @@ class MapMatchSqlContractTest {
                 "CREATE TABLE IF NOT EXISTS road_dataset_metadata",
                 "road_dataset_id    TEXT NOT NULL",
                 "source_osm_sha256  VARCHAR(64) NOT NULL",
-                "edge_count", "track_count", "total_meters", "importer", "imported_at")) {
+                "edge_count", "track_count", "total_meters", "importer", "imported_at",
+                "CREATE TABLE IF NOT EXISTS road_dataset_guard",
+                "CREATE TRIGGER road_edge_revision_trg")) {
             assertTrue(schemaDdl.contains(fragment), "road_schema.sql 必须包含路网元数据片段: " + fragment);
         }
+        String serviceSource = readRepoFile("mapmatch-service/src/main/java"
+                + "/com/sportverify/mapmatch/service/MapMatchService.java");
+        assertTrue(serviceSource.contains("LOCK TABLE road_edge IN ACCESS SHARE MODE"),
+                "MapMatchService 必须在首次快照前锁住 road_edge");
+        assertFalse(serviceSource.contains("pg_current_snapshot"),
+                "MapMatchService 缓存守卫不得依赖集群全局 pg_current_snapshot()");
         String script = readRepoFile("scripts/mapmatch/import-road-network.sh");
         for (String fragment : List.of(
                 "ORDER BY osm_way_id ASC, highway_type COLLATE \\\"C\\\" ASC",

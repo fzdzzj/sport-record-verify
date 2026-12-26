@@ -26,6 +26,32 @@ COMMENT ON COLUMN road_edge.road_level   IS '道路等级：1=高速/快速 2=�
 COMMENT ON COLUMN road_edge.geom         IS '道路折线 LINESTRING(WGS84)，匹配时 ST_DWithin 走 GIST 索引预筛候选边';
 
 -- ============================================================
+-- 路网缓存失效守卫（单行 MVCC 修订号 + 语句级触发器）：
+-- 仅在 road_edge 或 road_dataset_metadata 发生实际 DML/TRUNCATE 时递增，
+-- 与库内无关表（如 segment）或同实例其他数据库的写入完全隔离。
+-- ============================================================
+CREATE TABLE IF NOT EXISTS road_dataset_guard (
+    singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    revision  BIGINT NOT NULL DEFAULT 1
+);
+
+INSERT INTO road_dataset_guard (singleton, revision)
+VALUES (TRUE, 1)
+ON CONFLICT (singleton) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION bump_road_dataset_revision() RETURNS TRIGGER AS $$
+BEGIN
+    UPDATE road_dataset_guard SET revision = revision + 1 WHERE singleton;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS road_edge_revision_trg ON road_edge;
+CREATE TRIGGER road_edge_revision_trg
+    AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON road_edge
+    FOR EACH STATEMENT EXECUTE FUNCTION bump_road_dataset_revision();
+
+-- ============================================================
 -- 路网数据集元数据（路网身份拆分，与 road_edge 同一影子表事务原子切换）
 --   road_dataset_id   = 'sports-roadnet:v1:' + SHA-256(规范化实际边集 TSV UTF-8)
 --   source_osm_sha256 = 原始 OSM XML 文件字节的 SHA-256（裸 64 位小写 hex，不带 sha256: 前缀）
@@ -54,6 +80,11 @@ COMMENT ON COLUMN road_dataset_metadata.source_osm_sha256 IS
     '原始 OSM XML 文件字节 SHA-256，裸 64 位小写十六进制（与 API/证据的 sourceOsmSha256 一致）';
 COMMENT ON COLUMN road_dataset_metadata.track_count IS
     'highway_type=track 的边数（旧 7,621 边为 0；候选 7,676 边为 55）';
+
+DROP TRIGGER IF EXISTS road_dataset_metadata_revision_trg ON road_dataset_metadata;
+CREATE TRIGGER road_dataset_metadata_revision_trg
+    AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON road_dataset_metadata
+    FOR EACH STATEMENT EXECUTE FUNCTION bump_road_dataset_revision();
 
 -- ============================================================
 -- 赛段表（TASK-272 路段挑战与赛段刷榜）：一行 = 一个挑战赛段（KOM 空间主体）

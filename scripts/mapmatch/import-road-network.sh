@@ -87,6 +87,7 @@ METADATA_STAGING_TABLE="road_dataset_metadata_staging"
 psql < "$SCRIPT_DIR/road_schema.sql" > /dev/null
 psql -c "CREATE TABLE IF NOT EXISTS $STAGING_TABLE (LIKE road_edge INCLUDING ALL);" > /dev/null
 psql -c "CREATE TABLE IF NOT EXISTS $METADATA_STAGING_TABLE (LIKE $METADATA_TABLE INCLUDING ALL);" > /dev/null
+psql -c "DROP TRIGGER IF EXISTS road_edge_revision_trg ON $STAGING_TABLE; DROP TRIGGER IF EXISTS road_dataset_metadata_revision_trg ON $METADATA_STAGING_TABLE;" > /dev/null
 psql -c "TRUNCATE $STAGING_TABLE RESTART IDENTITY;" > /dev/null
 psql -c "TRUNCATE $METADATA_STAGING_TABLE;" > /dev/null
 # 单文件源码启动跑导入器（目标表 = 影子表），SQL 直接管道进 psql（零中间文件）
@@ -139,6 +140,17 @@ ALTER TABLE road_dataset_metadata RENAME TO road_dataset_metadata_old;
 ALTER TABLE road_dataset_metadata_staging RENAME TO road_dataset_metadata;
 ALTER TABLE road_dataset_metadata_old RENAME TO road_dataset_metadata_staging;
 COMMENT ON TABLE road_edge IS :'table_comment';
+DROP TRIGGER IF EXISTS road_edge_revision_trg ON road_edge_staging;
+DROP TRIGGER IF EXISTS road_edge_revision_trg ON road_edge;
+CREATE TRIGGER road_edge_revision_trg
+    AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON road_edge
+    FOR EACH STATEMENT EXECUTE FUNCTION bump_road_dataset_revision();
+DROP TRIGGER IF EXISTS road_dataset_metadata_revision_trg ON road_dataset_metadata_staging;
+DROP TRIGGER IF EXISTS road_dataset_metadata_revision_trg ON road_dataset_metadata;
+CREATE TRIGGER road_dataset_metadata_revision_trg
+    AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON road_dataset_metadata
+    FOR EACH STATEMENT EXECUTE FUNCTION bump_road_dataset_revision();
+UPDATE road_dataset_guard SET revision = revision + 1 WHERE singleton;
 COMMIT;
 SQL
 

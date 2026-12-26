@@ -6,6 +6,7 @@ import com.sportverify.api.mapmatch.dto.MapMatchResultDTO;
 import com.sportverify.mapmatch.config.MatchProperties;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.util.ArrayList;
@@ -24,10 +25,12 @@ import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * MapMatchService 路网身份读取单测：新元数据行、旧版导入覆盖新库后的过期元数据、旧表注释回退、
@@ -244,16 +247,65 @@ class MapMatchServiceRoadDatasetTest {
         assertThat(result.getRoadDatasetVersion()).isEqualTo(OLD_ACTUAL_ID);
     }
 
-    @Test
-    void 同一快照重复匹配_命中缓存不重复执行全表摘要() {
-        when(jdbcTemplate.queryForObject(contains("pg_current_snapshot"), eq(String.class)))
-                .thenReturn("750:750:");
+    private static Map<String, Object> edgeStateRow(
+            long relOid,
+            long relFilenode,
+            String relXmin,
+            String commentXmin,
+            String tableComment,
+            boolean hasTrigger,
+            String metadataRel,
+            String guardRel,
+            long tupIns,
+            long tupUpd,
+            long tupDel) {
+        Map<String, Object> row = new HashMap<>();
+        row.put("rel_oid", relOid);
+        row.put("rel_filenode", relFilenode);
+        row.put("rel_xmin", relXmin);
+        row.put("comment_xmin", commentXmin);
+        row.put("table_comment", tableComment);
+        row.put("has_revision_trigger", hasTrigger);
+        row.put("metadata_rel", metadataRel);
+        row.put("guard_rel", guardRel);
+        row.put("tup_ins", tupIns);
+        row.put("tup_upd", tupUpd);
+        row.put("tup_del", tupDel);
+        row.put("stat_reset_time", "");
+        return row;
+    }
+
+    private static Map<String, Object> metaStateRow(
+            long metaOid, String metaXmin, String rowXmin, String datasetId, String sourceSha) {
+        Map<String, Object> row = new HashMap<>();
+        row.put("meta_oid", metaOid);
+        row.put("meta_xmin", metaXmin);
+        row.put("row_xmin", rowXmin);
+        row.put("road_dataset_id", datasetId);
+        row.put("source_osm_sha256", sourceSha);
+        return row;
+    }
+
+    private void stubMetadata(String datasetId, String sourceSha) {
         when(jdbcTemplate.queryForObject(contains("to_regclass('road_dataset_metadata')"), eq(String.class)))
                 .thenReturn("road_dataset_metadata");
         Map<String, Object> row = new HashMap<>();
-        row.put("road_dataset_id", ACTUAL_ID);
-        row.put("source_osm_sha256", SOURCE_SHA);
-        when(jdbcTemplate.queryForList(contains("FROM road_dataset_metadata"))).thenReturn(List.of(row));
+        row.put("road_dataset_id", datasetId);
+        row.put("source_osm_sha256", sourceSha);
+        when(jdbcTemplate.queryForList(contains("SELECT road_dataset_id, source_osm_sha256 FROM road_dataset_metadata")))
+                .thenReturn(List.of(row));
+    }
+
+    @Test
+    void 同一路网状态重复匹配_命中缓存不重复执行全表摘要且不随外部写入失效() {
+        when(jdbcTemplate.queryForList(contains("AS rel_oid")))
+                .thenReturn(List.of(edgeStateRow(16400L, 16400L, "700", "700",
+                        "sports-dataset:" + ACTUAL_ID, true, "road_dataset_metadata", "road_dataset_guard", 7676L, 0L, 0L)));
+        when(jdbcTemplate.queryForObject(contains("FROM road_dataset_guard"), eq(Long.class)))
+                .thenReturn(1L);
+        when(jdbcTemplate.queryForList(contains("AS meta_oid")))
+                .thenReturn(List.of(metaStateRow(16410L, "700", "700", ACTUAL_ID, SOURCE_SHA)));
+        stubMetadata(ACTUAL_ID, SOURCE_SHA);
         when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
                 .thenReturn("sports-dataset:" + ACTUAL_ID);
         stubActualId(ACTUAL_ID);
@@ -265,20 +317,117 @@ class MapMatchServiceRoadDatasetTest {
             assertThat(result.getSourceOsmSha256()).isEqualTo(SOURCE_SHA);
         }
 
-        verify(jdbcTemplate, times(5)).queryForObject(contains("pg_current_snapshot"), eq(String.class));
+        verify(jdbcTemplate, times(5)).execute("LOCK TABLE road_edge IN ACCESS SHARE MODE");
+        verify(jdbcTemplate, times(5)).queryForList(contains("AS rel_oid"));
         verify(jdbcTemplate, times(1)).queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class));
     }
 
     @Test
-    void 快照推进后旧脚本重导或改边_立即失效并重算最新实际ID() {
-        when(jdbcTemplate.queryForObject(contains("pg_current_snapshot"), eq(String.class)))
-                .thenReturn("750:750:", "751:751:");
-        when(jdbcTemplate.queryForObject(contains("to_regclass('road_dataset_metadata')"), eq(String.class)))
-                .thenReturn("road_dataset_metadata");
-        Map<String, Object> row = new HashMap<>();
-        row.put("road_dataset_id", ACTUAL_ID);
-        row.put("source_osm_sha256", SOURCE_SHA);
-        when(jdbcTemplate.queryForList(contains("FROM road_dataset_metadata"))).thenReturn(List.of(row));
+    void 匹配前先锁表再解析路网身份再预筛候选边_保证同请求跨块版本一致() {
+        when(jdbcTemplate.queryForList(contains("AS rel_oid")))
+                .thenReturn(List.of(edgeStateRow(16400L, 16400L, "700", "700",
+                        "sports-dataset:" + ACTUAL_ID, true, null, "road_dataset_guard", 10L, 0L, 0L)));
+        when(jdbcTemplate.queryForObject(contains("FROM road_dataset_guard"), eq(Long.class)))
+                .thenReturn(1L);
+        stubNoMetadataTable();
+        when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
+                .thenReturn("sports-dataset:" + ACTUAL_ID);
+        stubActualId(ACTUAL_ID);
+        stubCandidates();
+
+        service.match(request(120));
+
+        InOrder order = inOrder(jdbcTemplate);
+        order.verify(jdbcTemplate).execute("LOCK TABLE road_edge IN ACCESS SHARE MODE");
+        order.verify(jdbcTemplate).queryForList(contains("AS rel_oid"));
+        order.verify(jdbcTemplate).queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class));
+        order.verify(jdbcTemplate, atLeast(3)).queryForList(contains("ST_MakeEnvelope"), eq(String.class),
+                anyDouble(), anyDouble(), anyDouble(), anyDouble(), anyDouble());
+    }
+
+    @Test
+    void 仅表注释或元数据行变化_立即失效并重算() {
+        when(jdbcTemplate.queryForList(contains("AS rel_oid")))
+                .thenReturn(
+                        List.of(edgeStateRow(16400L, 16400L, "700", "700",
+                                "sports-dataset:" + ACTUAL_ID, true, "road_dataset_metadata", "road_dataset_guard", 7676L, 0L, 0L)),
+                        List.of(edgeStateRow(16400L, 16400L, "700", "701",
+                                "sports-dataset:sha256:" + SOURCE_SHA, true, "road_dataset_metadata", "road_dataset_guard", 7676L, 0L, 0L)));
+        when(jdbcTemplate.queryForObject(contains("FROM road_dataset_guard"), eq(Long.class)))
+                .thenReturn(1L);
+        when(jdbcTemplate.queryForList(contains("AS meta_oid")))
+                .thenReturn(List.of(metaStateRow(16410L, "700", "700", ACTUAL_ID, SOURCE_SHA)));
+        stubMetadata(ACTUAL_ID, SOURCE_SHA);
+        when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
+                .thenReturn("sports-dataset:" + ACTUAL_ID, "sports-dataset:sha256:" + SOURCE_SHA);
+        stubActualId(ACTUAL_ID);
+        stubCandidates();
+
+        MapMatchResultDTO first = service.match(request(10));
+        MapMatchResultDTO second = service.match(request(10));
+
+        assertThat(first.getRoadDatasetVersion()).isEqualTo(ACTUAL_ID);
+        assertThat(second.getRoadDatasetVersion()).isEqualTo("sha256:" + SOURCE_SHA);
+        verify(jdbcTemplate, times(2)).queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class));
+    }
+
+    @Test
+    void 触发器守卫修订号推进_如改几何或直接增删_立即失效并重算最新实际ID() {
+        when(jdbcTemplate.queryForList(contains("AS rel_oid")))
+                .thenReturn(List.of(edgeStateRow(16400L, 16400L, "700", "700",
+                        "sports-dataset:" + ACTUAL_ID, true, "road_dataset_metadata", "road_dataset_guard", 7676L, 0L, 0L)));
+        when(jdbcTemplate.queryForObject(contains("FROM road_dataset_guard"), eq(Long.class)))
+                .thenReturn(1L, 2L);
+        when(jdbcTemplate.queryForList(contains("AS meta_oid")))
+                .thenReturn(List.of(metaStateRow(16410L, "700", "700", ACTUAL_ID, SOURCE_SHA)));
+        stubMetadata(ACTUAL_ID, SOURCE_SHA);
+        when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
+                .thenReturn("sports-dataset:" + ACTUAL_ID);
+        when(jdbcTemplate.queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class)))
+                .thenReturn(ACTUAL_ID, OLD_ACTUAL_ID);
+        stubCandidates();
+
+        MapMatchResultDTO first = service.match(request(10));
+        MapMatchResultDTO second = service.match(request(10));
+
+        assertThat(first.getRoadDatasetId()).isEqualTo(ACTUAL_ID);
+        assertThat(second.getRoadDatasetId()).isEqualTo(OLD_ACTUAL_ID);
+        assertThat(second.getSourceOsmSha256()).isNull();
+        verify(jdbcTemplate, times(2)).queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class));
+    }
+
+    @Test
+    void 无触发器旧库或旧换表后_单表统计推进仍立即失效缓存() {
+        when(jdbcTemplate.queryForList(contains("AS rel_oid")))
+                .thenReturn(
+                        List.of(edgeStateRow(16400L, 16400L, "700", "700",
+                                "sports-dataset:sha256:" + SOURCE_SHA, false, null, null, 7621L, 0L, 0L)),
+                        List.of(edgeStateRow(16400L, 16400L, "700", "700",
+                                "sports-dataset:sha256:" + SOURCE_SHA, false, null, null, 7621L, 1L, 0L)));
+        stubNoMetadataTable();
+        when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
+                .thenReturn("sports-dataset:sha256:" + SOURCE_SHA);
+        when(jdbcTemplate.queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class)))
+                .thenReturn(ACTUAL_ID, OLD_ACTUAL_ID);
+        stubCandidates();
+
+        MapMatchResultDTO first = service.match(request(10));
+        MapMatchResultDTO second = service.match(request(10));
+
+        assertThat(first.getRoadDatasetId()).isEqualTo(ACTUAL_ID);
+        assertThat(second.getRoadDatasetId()).isEqualTo(OLD_ACTUAL_ID);
+        verify(jdbcTemplate, times(2)).queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class));
+    }
+
+    @Test
+    void 连续两次换表回到相同OID_relXmin变化触发失效并重算() {
+        when(jdbcTemplate.queryForList(contains("AS rel_oid")))
+                .thenReturn(
+                        List.of(edgeStateRow(16400L, 16400L, "700", "700",
+                                "sports-dataset:" + ACTUAL_ID, false, null, null, 7676L, 0L, 0L)),
+                        List.of(edgeStateRow(16400L, 16400L, "705", "705",
+                                "sports-dataset:sha256:" + SOURCE_SHA, false, null, null, 7676L, 0L, 0L)));
+        stubNoMetadataTable();
         when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
                 .thenReturn("sports-dataset:" + ACTUAL_ID, "sports-dataset:sha256:" + SOURCE_SHA);
         when(jdbcTemplate.queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class)))
@@ -289,17 +438,37 @@ class MapMatchServiceRoadDatasetTest {
         MapMatchResultDTO second = service.match(request(10));
 
         assertThat(first.getRoadDatasetId()).isEqualTo(ACTUAL_ID);
-        assertThat(first.getRoadDatasetVersion()).isEqualTo(ACTUAL_ID);
         assertThat(second.getRoadDatasetId()).isEqualTo(OLD_ACTUAL_ID);
-        assertThat(second.getSourceOsmSha256()).isEqualTo(SOURCE_SHA);
         assertThat(second.getRoadDatasetVersion()).isEqualTo("sha256:" + SOURCE_SHA);
         verify(jdbcTemplate, times(2)).queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class));
     }
 
     @Test
-    void 同快照并发冷启动_单飞合并只执行一次摘要SQL() throws Exception {
-        when(jdbcTemplate.queryForObject(contains("pg_current_snapshot"), eq(String.class)))
-                .thenReturn("760:760:");
+    void 预热加锁并填充缓存_后续同状态匹配零摘要扫描() {
+        when(jdbcTemplate.queryForList(contains("AS rel_oid")))
+                .thenReturn(List.of(edgeStateRow(16400L, 16400L, "700", "700",
+                        "sports-dataset:" + ACTUAL_ID, true, null, "road_dataset_guard", 10L, 0L, 0L)));
+        when(jdbcTemplate.queryForObject(contains("FROM road_dataset_guard"), eq(Long.class)))
+                .thenReturn(1L);
+        stubNoMetadataTable();
+        when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
+                .thenReturn("sports-dataset:" + ACTUAL_ID);
+        stubActualId(ACTUAL_ID);
+        stubCandidates();
+
+        service.warmUpRoadDataset();
+        MapMatchResultDTO matched = service.match(request(10));
+
+        assertThat(matched.getRoadDatasetId()).isEqualTo(ACTUAL_ID);
+        verify(jdbcTemplate, times(2)).execute("LOCK TABLE road_edge IN ACCESS SHARE MODE");
+        verify(jdbcTemplate, times(1)).queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class));
+    }
+
+    @Test
+    void 同状态并发冷启动_单飞合并只执行一次摘要SQL() throws Exception {
+        when(jdbcTemplate.queryForList(contains("AS rel_oid")))
+                .thenReturn(List.of(edgeStateRow(16400L, 16400L, "760", "760",
+                        "sports-dataset:sha256:" + SOURCE_SHA, false, null, null, 7621L, 0L, 0L)));
         stubNoMetadataTable();
         when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
                 .thenReturn("sports-dataset:sha256:" + SOURCE_SHA);
@@ -338,8 +507,9 @@ class MapMatchServiceRoadDatasetTest {
 
     @Test
     void 摘要查询异常不污染缓存_下次请求正常重试恢复() {
-        when(jdbcTemplate.queryForObject(contains("pg_current_snapshot"), eq(String.class)))
-                .thenReturn("770:770:");
+        when(jdbcTemplate.queryForList(contains("AS rel_oid")))
+                .thenReturn(List.of(edgeStateRow(16400L, 16400L, "770", "770",
+                        "sports-dataset:sha256:" + SOURCE_SHA, false, null, null, 7621L, 0L, 0L)));
         stubNoMetadataTable();
         when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
                 .thenReturn("sports-dataset:sha256:" + SOURCE_SHA);
