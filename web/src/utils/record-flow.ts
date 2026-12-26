@@ -5,6 +5,8 @@ export interface RecordFlowInput {
   initialVerdict?: number | null
   appealStatus?: number | null
   contributionState?: string | null
+  businessReasonCode?: string | null
+  businessReasonLabel?: string | null
 }
 
 export interface RecordFlowStep {
@@ -35,9 +37,53 @@ export function contributionStateLabel(state?: string | null): string {
     INELIGIBLE: '不符合计榜条件',
     WITHDRAWN: '已撤回',
     WITHDRAWING: '撤回处理中',
+    SYNCING: '同步中',
     UNAVAILABLE: '暂不可查',
   }
   return state ? labels[state] || '暂不可查' : '等待查榜'
+}
+
+const BUSINESS_REASON_LABELS: Record<string, string> = {
+  TRACK_QUALITY_INSUFFICIENT: '轨迹质量不足',
+  MAP_COVERAGE_INSUFFICIENT: '地图覆盖不足',
+  MATCHING_SERVICE_UNAVAILABLE: '匹配服务不可用',
+  RULE_HIT: '规则确实命中',
+  NONE: '校验通过',
+}
+
+/** B 的业务原因是初判解释；优先使用服务端 label，旧数据只有 code 时使用稳定兜底。 */
+export function resolveBusinessReasonLabel(
+  code?: string | null,
+  label?: string | null,
+): string {
+  if (label && label.trim()) return label.trim()
+  return code ? BUSINESS_REASON_LABELS[code] || code : ''
+}
+
+export function businessReasonTone(code?: string | null): string {
+  if (code === 'NONE') return 'green'
+  if (code === 'RULE_HIT') return 'red'
+  if (code === 'TRACK_QUALITY_INSUFFICIENT') return 'gold'
+  if (code === 'MAP_COVERAGE_INSUFFICIENT' || code === 'MATCHING_SERVICE_UNAVAILABLE') return 'orange'
+  return 'default'
+}
+
+/** 解释初判业务原因与当前 verdict 的关系，尤其避免把“通过”与覆盖/匹配不足混为一谈。 */
+export function businessReasonNote(code?: string | null): string {
+  switch (code) {
+    case 'MAP_COVERAGE_INSUFFICIENT':
+      return '初判未取得 R5 路网结论：地图覆盖不足。该原因可以与判定通过并存，当前是否通过仍以判定结论为准。'
+    case 'MATCHING_SERVICE_UNAVAILABLE':
+      return '初判未取得 R5 匹配结论：匹配服务不可用或返回空结果。该原因可以与判定通过并存，需结合后续复核。'
+    case 'TRACK_QUALITY_INSUFFICIENT':
+      return '初判显示轨迹质量不足，仅说明采样或漂移证据不足，不等同于已确认作弊；当前结论以判定为准。'
+    case 'RULE_HIT':
+      return '初判存在决定性的规则命中；是否改判以及理由以单独展示的终判记录为准。'
+    case 'NONE':
+      return '初判未发现需要提示的业务异常；后续是否改判见终判记录。'
+    default:
+      return '历史判定可能尚无稳定业务原因；终判信息请以单独展示的终判记录为准。'
+  }
 }
 
 /**
@@ -48,6 +94,7 @@ export function contributionStateLabel(state?: string | null): string {
  */
 export function buildRecordFlow(input: RecordFlowInput): RecordFlowStep[] {
   const { verdict, initialVerdict, appealStatus, contributionState } = input
+  const reasonLabel = resolveBusinessReasonLabel(input.businessReasonCode, input.businessReasonLabel)
   const hasAppeal = appealStatus != null
   const overturned = initialVerdict === 2 && verdict === 1
 
@@ -57,10 +104,19 @@ export function buildRecordFlow(input: RecordFlowInput): RecordFlowStep[] {
     verdictDescription = '正在核验轨迹，请稍候'
     verdictStatus = 'process'
   } else if (verdict === 1) {
-    verdictDescription = overturned ? '初判未通过，经申诉改判通过' : '运动真实性校验通过'
+    if (overturned) {
+      verdictDescription = '初判未通过，经申诉改判通过'
+    } else if (input.businessReasonCode === 'MAP_COVERAGE_INSUFFICIENT'
+      || input.businessReasonCode === 'MATCHING_SERVICE_UNAVAILABLE') {
+      verdictDescription = `初判判定通过（${reasonLabel}，本次未取得 R5 路网结论）`
+    } else {
+      verdictDescription = '运动真实性校验通过'
+    }
     verdictStatus = 'finish'
   } else if (verdict === 2) {
-    verdictDescription = '运动真实性校验未通过，可查看原因并申诉'
+    verdictDescription = reasonLabel
+      ? `初判未通过：${reasonLabel}，可查看原因并申诉`
+      : '运动真实性校验未通过，可查看原因并申诉'
     verdictStatus = 'error'
   }
 
@@ -106,6 +162,10 @@ export function buildRecordFlow(input: RecordFlowInput): RecordFlowStep[] {
       break
     case 'WITHDRAWING':
       contributionDescription = '撤回处理中：请稍后刷新'
+      contributionStatus = 'process'
+      break
+    case 'SYNCING':
+      contributionDescription = '同步中：管理员已终判，正在等待记录状态生效'
       contributionStatus = 'process'
       break
     case 'UNAVAILABLE':

@@ -81,8 +81,16 @@
                     </span>
                   </div>
 
+                  <div v-if="initialBusinessReasonLabel" class="mt-3" data-testid="admin-initial-business-reason">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="font-medium">初判业务原因</span>
+                      <a-tag :color="initialBusinessReasonTone">{{ initialBusinessReasonLabel }}</a-tag>
+                    </div>
+                    <p class="mt-1 text-xs text-gray-600">{{ initialBusinessReasonNote }}</p>
+                  </div>
+
                   <div class="mt-3">
-                    <div class="font-medium mb-1">简明判定原因</div>
+                    <div class="font-medium mb-1">初判规则明细</div>
                     <ul v-if="selectedCase.verification.decisionReasons?.length" class="space-y-2">
                       <li
                         v-for="reason in selectedCase.verification.decisionReasons"
@@ -164,7 +172,10 @@
                         </div>
                       </template>
                     </a-alert>
-                    <div class="text-xs text-gray-500 mt-2">终判结论已生效，不能再改为另一种结论。</div>
+                    <div v-if="caseSyncPending" class="text-xs text-blue-600 mt-2" data-testid="case-syncing">
+                      同步中：终判结论已保存，记录状态与榜单贡献尚待同步；不能改为另一种终判结论。
+                    </div>
+                    <div v-else class="text-xs text-gray-500 mt-2">终判结论已生效，不能再改为另一种结论。</div>
                   </template>
 
                   <a-alert v-if="reviewError" type="error" :message="reviewError" class="mt-3" show-icon />
@@ -212,6 +223,9 @@ import RecordFlowSteps from '@/components/RecordFlowSteps.vue'
 import {
   appealStatusLabel,
   buildRecordFlow,
+  businessReasonNote,
+  businessReasonTone,
+  resolveBusinessReasonLabel,
   verdictLabel,
 } from '@/utils/record-flow'
 
@@ -243,6 +257,16 @@ const pendingColumns = [
 
 const pendingAppeal = computed(() => selectedCase.value?.appeal.status === 0)
 const finalAppeal = computed(() => selectedCase.value?.appeal.status === 1 || selectedCase.value?.appeal.status === 2)
+const caseSyncPending = computed(() =>
+  finalAppeal.value
+  && selectedCase.value?.record?.status === 4,
+)
+const initialBusinessReasonLabel = computed(() => resolveBusinessReasonLabel(
+  selectedCase.value?.verification?.businessReasonCode,
+  selectedCase.value?.verification?.businessReasonLabel,
+))
+const initialBusinessReasonTone = computed(() => businessReasonTone(selectedCase.value?.verification?.businessReasonCode))
+const initialBusinessReasonNote = computed(() => businessReasonNote(selectedCase.value?.verification?.businessReasonCode))
 const showInitialVerdict = computed(() => {
   const verification = selectedCase.value?.verification
   return verification?.initialVerdict != null && verification.initialVerdict !== verification.verdict
@@ -262,7 +286,9 @@ const caseFlowSteps = computed(() => buildRecordFlow({
   verdict: selectedCase.value?.verification?.verdict,
   initialVerdict: selectedCase.value?.verification?.initialVerdict,
   appealStatus: selectedCase.value?.appeal.status,
-  contributionState: undefined,
+  contributionState: caseSyncPending.value ? 'SYNCING' : undefined,
+  businessReasonCode: selectedCase.value?.verification?.businessReasonCode,
+  businessReasonLabel: selectedCase.value?.verification?.businessReasonLabel,
 }))
 
 function formatWhen(value?: string): string {

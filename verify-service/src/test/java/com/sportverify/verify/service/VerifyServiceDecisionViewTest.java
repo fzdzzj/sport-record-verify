@@ -84,6 +84,29 @@ class VerifyServiceDecisionViewTest {
     }
 
     @Test
+    void verificationViewKeepsBusinessReasonAlongsideInitialVerdictAndPlainReasons() {
+        VerificationResult row = new VerificationResult();
+        row.setRecordId(6L);
+        row.setVerdict(Verdict.PASSED.getCode());
+        row.setBusinessReasonCode("TRACK_QUALITY_INSUFFICIENT");
+        row.setScore(70);
+        row.setRuleHits("{\"verdict\":\"REJECTED\",\"hits\":["
+                + "{\"rule\":\"R2_ACCEL\",\"level\":\"SOFT\",\"detail\":\"internal-10.2m/s2\"}]}");
+        row.setCheckedAt(LocalDateTime.now());
+        when(verificationResultMapper.selectById(6L)).thenReturn(row);
+
+        VerificationResultDTO dto = service.getVerificationResult(6L);
+
+        assertEquals(Verdict.PASSED.getCode(), dto.getVerdict());
+        assertEquals(Verdict.REJECTED.getCode(), dto.getInitialVerdict());
+        assertEquals("TRACK_QUALITY_INSUFFICIENT", dto.getBusinessReasonCode());
+        assertEquals("轨迹质量不足", dto.getBusinessReasonLabel());
+        assertEquals(1, dto.getDecisionReasons().size());
+        assertEquals("R2_ACCEL", dto.getDecisionReasons().get(0).getRule());
+        assertEquals(row.getRuleHits(), dto.getRuleHits());
+    }
+
+    @Test
     void appealByRecordReturnsPersistedReasonAndFinalReason() {
         Appeal appeal = appeal(AppealStatus.RE_PASSED.getCode());
         appeal.setReason("当时设备记录正常");

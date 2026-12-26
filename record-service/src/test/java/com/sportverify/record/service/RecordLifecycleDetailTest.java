@@ -101,6 +101,62 @@ class RecordLifecycleDetailTest {
     }
 
     @Test
+    void pendingCreditUsesTheSameCoalescedMileageAsLeaderboardService() {
+        SportRecord record = record(42L, RecordStatus.RE_PASSED.getCode(), 0, "10.00");
+        record.setVerifiedDistanceKm(new BigDecimal("3.50"));
+        stubDecision(record, null);
+        when(leaderboardApi.getContribution(42L)).thenReturn(Result.success(null));
+
+        SportRecordDTO dto = service.getRecordDetail(42L, 100L);
+
+        assertEquals(LeaderboardContributionState.PENDING_CREDIT,
+                dto.getLeaderboardContribution().getState());
+        assertEquals(0, new BigDecimal("3.50").compareTo(dto.getLeaderboardContribution().getDistance()));
+    }
+
+    @Test
+    void verifiedZeroDistanceOverridesPositiveSubmittedDistanceForEligibility() {
+        SportRecord record = record(42L, RecordStatus.PASSED.getCode(), 0, "5.00");
+        record.setVerifiedDistanceKm(BigDecimal.ZERO);
+        stubDecision(record, null);
+        when(leaderboardApi.getContribution(42L)).thenReturn(Result.success(null));
+
+        SportRecordDTO dto = service.getRecordDetail(42L, 100L);
+
+        assertEquals(LeaderboardContributionState.INELIGIBLE,
+                dto.getLeaderboardContribution().getState());
+        assertNull(dto.getLeaderboardContribution().getDistance());
+        assertTrue(dto.getLeaderboardContribution().getMessage().contains("核定里程"));
+    }
+
+    @Test
+    void finalAppealWhileRecordStatusStillAppealingShowsSyncing() {
+        SportRecord record = record(42L, RecordStatus.APPEALING.getCode(), 0, "5.00");
+        record.setVerifiedDistanceKm(new BigDecimal("5.00"));
+        when(sportRecordMapper.selectById(42L)).thenReturn(record);
+        VerificationResultDTO verification = new VerificationResultDTO();
+        verification.setRecordId(42L);
+        verification.setVerdict(1);
+        verification.setInitialVerdict(2);
+        when(verifyApi.getVerificationResult(42L)).thenReturn(Result.success(verification));
+        AppealDTO appeal = new AppealDTO();
+        appeal.setRecordId(42L);
+        appeal.setStatus(AppealStatus.RE_PASSED.getCode());
+        appeal.setRecheckResult("管理员已复核通过");
+        when(verifyApi.getAppealByRecordId(42L)).thenReturn(Result.success(appeal));
+
+        SportRecordDTO dto = service.getRecordDetail(42L, 100L);
+
+        assertEquals(LeaderboardContributionState.SYNCING,
+                dto.getLeaderboardContribution().getState());
+        assertEquals("同步中", dto.getLeaderboardContribution().getLabel());
+        assertTrue(dto.getLeaderboardContribution().getMessage().contains("管理员已作出终判"));
+        assertTrue(dto.getLeaderboardContribution().getRetryable());
+        assertNull(dto.getLeaderboardContribution().getDistance());
+        verifyNoInteractions(leaderboardApi);
+    }
+
+    @Test
     void rejectedRecordWithoutContributionIsIneligible() {
         SportRecord record = record(42L, RecordStatus.REJECTED.getCode(), 0, "5.00");
         stubDecision(record, null);

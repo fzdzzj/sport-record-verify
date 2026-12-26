@@ -57,6 +57,9 @@ export interface VerificationResultDTO {
   verdict: number // 0=VERIFYING, 1=PASSED, 2=REJECTED
   initialVerdict?: number | null
   score?: number
+  /** B 的初判稳定业务原因码 / 中文标签；终判只改变 verdict，不改写初判原因。 */
+  businessReasonCode?: string | null
+  businessReasonLabel?: string | null
   ruleHits?: string
   decisionReasons?: DecisionReasonDTO[]
   checkedAt?: string
@@ -280,6 +283,7 @@ export type LeaderboardContributionState =
   | 'INELIGIBLE'
   | 'WITHDRAWN'
   | 'WITHDRAWING'
+  | 'SYNCING'
   | 'UNAVAILABLE'
 
 export interface LeaderboardContributionViewDTO {

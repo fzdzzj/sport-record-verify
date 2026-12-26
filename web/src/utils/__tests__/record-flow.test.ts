@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { appealStatusLabel, buildRecordFlow, contributionStateLabel, verdictLabel } from '@/utils/record-flow'
+import {
+  appealStatusLabel,
+  buildRecordFlow,
+  businessReasonNote,
+  contributionStateLabel,
+  resolveBusinessReasonLabel,
+  verdictLabel,
+} from '@/utils/record-flow'
 
 describe('record-flow', () => {
   it('explains a rejected record with no appeal yet', () => {
@@ -36,6 +43,37 @@ describe('record-flow', () => {
       .toContain('不符合计榜条件')
     expect(buildRecordFlow({ verdict: 1, appealStatus: null, contributionState: 'UNAVAILABLE' })[4].description)
       .toContain('暂不可查')
+  })
+
+  it('keeps an initial coverage limitation visible next to a passed verdict', () => {
+    const steps = buildRecordFlow({
+      verdict: 1,
+      initialVerdict: 1,
+      appealStatus: null,
+      contributionState: 'PENDING_CREDIT',
+      businessReasonCode: 'MAP_COVERAGE_INSUFFICIENT',
+      businessReasonLabel: '地图覆盖不足',
+    })
+    expect(steps[1].status).toBe('finish')
+    expect(steps[1].description).toContain('通过')
+    expect(steps[1].description).toContain('地图覆盖不足')
+    expect(steps[1].description).toContain('未取得 R5 路网结论')
+    expect(businessReasonNote('MATCHING_SERVICE_UNAVAILABLE')).toContain('可以与判定通过并存')
+    expect(resolveBusinessReasonLabel('RULE_HIT', null)).toBe('规则确实命中')
+  })
+
+  it('shows syncing after a final appeal decision while the record status is still pending', () => {
+    const steps = buildRecordFlow({
+      verdict: 1,
+      initialVerdict: 2,
+      appealStatus: 1,
+      contributionState: 'SYNCING',
+      businessReasonCode: 'RULE_HIT',
+    })
+    expect(steps[3].status).toBe('finish')
+    expect(steps[4].status).toBe('process')
+    expect(steps[4].description).toContain('同步中')
+    expect(contributionStateLabel('SYNCING')).toBe('同步中')
   })
 
   it('keeps unknown information in a waiting state rather than guessing', () => {

@@ -17,13 +17,13 @@
         message="从首页「最近记录」的「查看轨迹」链接进入，或在此输入 recordId 后加载。"
       />
 
-      <template v-if="recordId">
+      <template v-if="activeRecordId">
         <RecordFlowSteps v-if="verifyResult || detail" :steps="recordFlowSteps" />
 
         <!-- 运动判定与榜单贡献是两个独立事实，分开展示，避免把“通过”误读成“已入榜” -->
         <a-card size="small" title="运动判定" class="mb-4">
           <template #extra>
-            <router-link :to="{ path: '/verdict', query: { id: recordId } }" class="text-blue-600 text-sm hover:underline">
+            <router-link :to="{ path: '/verdict', query: { id: activeRecordId } }" class="text-blue-600 text-sm hover:underline">
               查看申诉与终判
             </router-link>
           </template>
@@ -39,8 +39,15 @@
             <p v-if="overturned" class="mt-2 text-sm text-green-700">
               初判为“未通过”，经申诉终审已改判通过；以下保留初判原因，便于核对。
             </p>
+            <div v-if="initialBusinessReasonLabel" class="mt-3" data-testid="initial-business-reason">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-sm font-medium">初判业务原因</span>
+                <a-tag :color="initialBusinessReasonTone">{{ initialBusinessReasonLabel }}</a-tag>
+              </div>
+              <p class="mt-1 text-xs text-gray-600">{{ initialBusinessReasonNote }}</p>
+            </div>
             <div v-if="decisionReasons.length" class="mt-3">
-              <div class="text-sm font-medium mb-1">{{ overturned ? '初判未通过的原因' : '判定原因' }}</div>
+              <div class="text-sm font-medium mb-1">初判规则明细</div>
               <ul class="space-y-2">
                 <li v-for="reason in decisionReasons" :key="`${reason.rule}-${reason.level}`" class="text-sm">
                   <span class="font-medium">{{ reason.title }}</span>
@@ -49,7 +56,7 @@
                 </li>
               </ul>
             </div>
-            <p v-else-if="verifyResult.verdict === 1 && !overturned" class="mt-3 text-sm text-green-700">
+            <p v-else-if="verifyResult.verdict === 1 && !overturned && !initialBusinessReasonLabel" class="mt-3 text-sm text-green-700">
               未发现导致拒绝的判定原因。
             </p>
             <a-alert v-if="verifyResult.verdict === 2" type="warning" show-icon class="mt-3">
@@ -131,7 +138,7 @@
       <a-spin :spinning="loading">
         <a-alert v-if="permError" type="error" :message="permErrorMsg" />
         <a-alert v-else-if="loadError" type="error" :message="loadError" />
-        <div v-else-if="recordId && !loading && points.length === 0" class="text-gray-500 py-6 text-center">
+        <div v-else-if="activeRecordId && !loading && points.length === 0" class="text-gray-500 py-6 text-center">
           该记录没有轨迹点（空态）。
         </div>
 
@@ -402,19 +409,24 @@
       </div>
 
       <!-- D 的独立赛段成绩组件接入位；当前保留 C 的轨迹预览作为过渡，D 合并后替换为正式成绩组件。 -->
-      <RecordSegmentEffortSlot v-if="recordId" :record-id="recordId" :points="points">
-        <SegmentResults v-if="points.length" :record-id="Number(recordId)" :points="points" />
+      <RecordSegmentEffortSlot v-if="activeRecordId" :record-id="activeRecordId" :points="points">
+        <RecordSegmentResults
+          :record-id="activeRecordId"
+          :points="points"
+          :refresh-key="detail"
+        />
       </RecordSegmentEffortSlot>
     </a-card>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router/auto'
 import { message } from 'ant-design-vue'
 import RecordFlowSteps from '@/components/RecordFlowSteps.vue'
 import RecordSegmentEffortSlot from '@/components/RecordSegmentEffortSlot.vue'
+import RecordSegmentResults from '@/components/RecordSegmentResults.vue'
 import {
   getRecordPoints,
   getVerifyResult,
@@ -434,18 +446,26 @@ import {
   type KilometerSplitDTO,
   type TrackComparisonDTO,
 } from '@/api/client'
-import SegmentResults from '@/components/SegmentResults.vue'
 import { generateGpx } from '@/utils/gpx'
 import { computePaceSeries, formatPace, isDrawablePace } from '@/utils/pace'
 import { computeKilometerSplits } from '@/utils/splits'
 import { formatInstantPace, formatPlaybackClock, getPointAtProgress } from '@/utils/track-playback'
-import { buildRecordFlow, verdictLabel as formatVerdictLabel } from '@/utils/record-flow'
+import {
+  buildRecordFlow,
+  businessReasonNote,
+  businessReasonTone,
+  resolveBusinessReasonLabel,
+  verdictLabel as formatVerdictLabel,
+} from '@/utils/record-flow'
 import { hasAccessToken } from '@/utils/token'
 
 const route = useRoute()
 const router = useRouter()
 
 const recordId = ref<string>('')
+/** 只有整条记录轨迹按权限读取成功后才与 points 一起发布，避免输入框已切到 B 而页面仍展示 A。 */
+const activeRecordId = ref<string>('')
+let loadSeq = 0
 const points = ref<TrackPointDTO[]>([])
 const verifyResult = ref<VerificationResultDTO | null>(null)
 const summaryDegraded = ref(false)
@@ -503,10 +523,12 @@ const paceLabel = computed(() => {
 })
 
 /** 加载详情 + 并发拉取判定/点赞态（与 TASK-236 同 Side-effect 组织） */
-async function loadDetail() {
+async function loadDetail(targetId = activeRecordId.value, expectedSeq = loadSeq) {
+  if (!targetId || activeRecordId.value !== targetId || expectedSeq !== loadSeq) return
   detailRefreshing.value = true
   try {
-    const res = await getRecordDetail(recordId.value)
+    const res = await getRecordDetail(targetId)
+    if (activeRecordId.value !== targetId || expectedSeq !== loadSeq) return
     detail.value = res.data
     if (res.data.verificationResult) {
       verifyResult.value = res.data.verificationResult
@@ -514,34 +536,39 @@ async function loadDetail() {
     }
     appeal.value = res.data.appeal || null
   } catch (e: any) {
+    if (activeRecordId.value !== targetId || expectedSeq !== loadSeq) return
     // 详情失败仅降级为「仅展示轨迹」（归属 403 已由 permError 兜底，不重复展示）
     detail.value = null
     appeal.value = null
   } finally {
-    detailRefreshing.value = false
+    if (activeRecordId.value === targetId && expectedSeq === loadSeq) detailRefreshing.value = false
   }
 }
 
 /** 原地切换可见性（TASK-245 B22/B29）：下拉 change 即保存，失败回滚并提示 */
 async function onVisibilityChange(value: number) {
-  if (visUpdating.value || !detail.value) return
+  const targetId = activeRecordId.value
+  const expectedSeq = loadSeq
+  if (!targetId || visUpdating.value || !detail.value) return
   const prev = detail.value.visibility
   visUpdating.value = true
   visError.value = ''
   detail.value.visibility = value
   try {
-    const res = await updateRecordVisibility(recordId.value, value)
+    const res = await updateRecordVisibility(targetId, value)
+    if (activeRecordId.value !== targetId || expectedSeq !== loadSeq) return
     detail.value = res.data
     // 可见性改为私密/好友后，重新读取贡献账本以展示“已撤回”（或撤回处理中）。
-    await loadDetail()
+    await loadDetail(targetId, expectedSeq)
   } catch (e: any) {
+    if (activeRecordId.value !== targetId || expectedSeq !== loadSeq) return
     detail.value.visibility = prev
     visError.value =
       e.code === 1002 || e.status === 403
         ? '越权：仅本人可修改可见性'
         : (e.code ? `[${e.code}] ${e.message}` : (e.message || '修改可见性失败'))
   } finally {
-    visUpdating.value = false
+    if (expectedSeq === loadSeq) visUpdating.value = false
   }
 }
 
@@ -583,28 +610,36 @@ const verdictColor = computed(() => {
 })
 const contribution = computed(() => detail.value?.leaderboardContribution || null)
 const decisionReasons = computed(() => verifyResult.value?.decisionReasons || [])
+const initialBusinessReasonLabel = computed(() => resolveBusinessReasonLabel(
+  verifyResult.value?.businessReasonCode,
+  verifyResult.value?.businessReasonLabel,
+))
+const initialBusinessReasonTone = computed(() => businessReasonTone(verifyResult.value?.businessReasonCode))
+const initialBusinessReasonNote = computed(() => businessReasonNote(verifyResult.value?.businessReasonCode))
 const overturned = computed(() => verifyResult.value?.initialVerdict === 2 && verifyResult.value?.verdict === 1)
 const recordFlowSteps = computed(() => buildRecordFlow({
   verdict: verifyResult.value?.verdict,
   initialVerdict: verifyResult.value?.initialVerdict,
   appealStatus: appeal.value?.status,
   contributionState: contribution.value?.state,
+  businessReasonCode: verifyResult.value?.businessReasonCode,
+  businessReasonLabel: verifyResult.value?.businessReasonLabel,
 }))
 
 function contributionTagColor(state: string): string {
   if (state === 'CREDITED') return 'green'
-  if (state === 'PENDING_CREDIT' || state === 'WITHDRAWING') return 'blue'
+  if (state === 'PENDING_CREDIT' || state === 'WITHDRAWING' || state === 'SYNCING') return 'blue'
   if (state === 'WITHDRAWN' || state === 'UNAVAILABLE') return 'red'
   return 'default'
 }
 
 async function refreshLifecycle() {
-  await loadDetail()
+  await loadDetail(activeRecordId.value, loadSeq)
 }
 
 /** 拒绝申诉引导（TASK-237）：一键带参跳转 /verdict（与首页操作列同范式，query.id 供 verdict 页装载） */
 function goAppeal() {
-  router.push({ path: '/verdict', query: { id: recordId.value } })
+  router.push({ path: '/verdict', query: { id: activeRecordId.value || recordId.value } })
 }
 
 /** 有效数值坐标点集（几何投影与悬停标题共用，过滤非法 lat/lng） */
@@ -672,21 +707,25 @@ const matchedRatioPct = computed(() =>
 )
 
 /** 轨迹加载后异步调取纠偏对比（POST /mapmatch/match/compare）；失败降级为仅原始轨迹，不阻断主渲染 */
-async function loadComparison() {
+async function loadComparison(targetId = activeRecordId.value, expectedSeq = loadSeq) {
+  if (!targetId || activeRecordId.value !== targetId || expectedSeq !== loadSeq) return
   comparison.value = null
   compareError.value = ''
   resetPlayback()
-  if (!points.value.length) return
+  const snapshot = points.value
+  if (!snapshot.length) return
   compareLoading.value = true
   try {
     const res = await getTrackComparison(
-      points.value.map((p) => ({ seq: p.seq, lat: Number(p.lat), lng: Number(p.lng), ts: p.ts })),
+      snapshot.map((p) => ({ seq: p.seq, lat: Number(p.lat), lng: Number(p.lng), ts: p.ts })),
     )
+    if (activeRecordId.value !== targetId || expectedSeq !== loadSeq) return
     comparison.value = res.data
   } catch {
+    if (activeRecordId.value !== targetId || expectedSeq !== loadSeq) return
     compareError.value = '纠偏对比服务暂不可用，已降级为仅原始轨迹展示。'
   } finally {
-    compareLoading.value = false
+    if (activeRecordId.value === targetId && expectedSeq === loadSeq) compareLoading.value = false
   }
 }
 
@@ -961,14 +1000,18 @@ function paceTitle(g: PaceDisplayItem): string {
 const splits = ref<RecordSplitsDTO | null>(null)
 
 /** 轨迹加载后异步切片；后端失败 → 纯前端本地切片无缝兜底 */
-async function loadSplits() {
+async function loadSplits(targetId = activeRecordId.value, expectedSeq = loadSeq) {
+  if (!targetId || activeRecordId.value !== targetId || expectedSeq !== loadSeq) return
   splits.value = null
-  if (!points.value.length) return
+  const snapshot = points.value
+  if (!snapshot.length) return
   try {
-    const res = await getRecordSplits(recordId.value)
+    const res = await getRecordSplits(targetId)
+    if (activeRecordId.value !== targetId || expectedSeq !== loadSeq) return
     splits.value = res.data
   } catch {
-    splits.value = computeKilometerSplits(points.value, Number(recordId.value) || 0)
+    if (activeRecordId.value !== targetId || expectedSeq !== loadSeq) return
+    splits.value = computeKilometerSplits(snapshot, Number(targetId) || 0)
   }
 }
 
@@ -1085,46 +1128,69 @@ function formatAvgSpeed(avgSpeed?: number): string {
 }
 
 async function load() {
-  if (!recordId.value) return
+  const targetId = recordId.value.trim()
+  if (!targetId) return
+  const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
   permError.value = false
+  activeRecordId.value = ''
+  points.value = []
   verifyResult.value = null
   summaryDegraded.value = false
+  detail.value = null
+  appeal.value = null
+  detailRefreshing.value = false
+  visUpdating.value = false
+  visError.value = ''
   likeInfo.value = null
+  likeLoading.value = false
+  splits.value = null
+  comparison.value = null
+  compareError.value = ''
+  compareLoading.value = false
+  resetPlayback()
   try {
     // 全量拉取：首包 size=500；若 total > 已收点数，自动循环分页按批追加直至齐备
     // （防超大死循环，上限 20000 点对齐 DTO 契约；>500 点不再腰斩轨迹与 GPX）
-    const firstRes = await getRecordPoints(recordId.value, 1, 500)
+    const firstRes = await getRecordPoints(targetId, 1, 500)
+    if (seq !== loadSeq) return
     let allPoints = (firstRes.data && firstRes.data.records) || []
     const totalPoints = (firstRes.data && firstRes.data.total) || allPoints.length
     let curPage = 1
     const pageSize = 500
     while (allPoints.length < totalPoints && allPoints.length < 20000) {
       curPage++
-      const nextRes = await getRecordPoints(recordId.value, curPage, pageSize)
+      const nextRes = await getRecordPoints(targetId, curPage, pageSize)
+      if (seq !== loadSeq) return
       const nextBatch = (nextRes.data && nextRes.data.records) || []
       if (!nextBatch.length) break
       allPoints = allPoints.concat(nextBatch)
     }
+    if (seq !== loadSeq) return
+    // 只有在整条记录点列按权限读取成功后才同时发布记录 ID 与点列；旧请求即使迟到也无法写回。
+    activeRecordId.value = targetId
     points.value = allPoints
-    // 赛段匹配预览与历史上报弹窗由 SegmentResults 在 points 就绪后自行查询。
+    // 赛段区只挂 D 的 RecordSegmentResults；它按当前记录向服务端读取正式成绩及其独立路线预览。
     // 公里分段切片（TASK-273）：有轨迹点即异步调取 /splits，失败降级本地切片，不阻断主渲染
-    void loadSplits()
+    void loadSplits(targetId, seq)
     // 智能纠偏对比（TASK-274）：有轨迹点即异步调取 /match/compare，失败降级纯原始轨迹
-    void loadComparison()
+    void loadComparison(targetId, seq)
     // 摘要头 + 详情指标 + 点赞态：并发调取，任一失败静默降级（403 权限/非通过 6001/摘要缺失均不阻断轨迹渲染）
     await Promise.allSettled([
-      getVerifyResult(recordId.value)
+      getVerifyResult(targetId)
         .then((vr) => {
+          if (seq !== loadSeq || activeRecordId.value !== targetId) return
           verifyResult.value = vr.data
         })
         .catch(() => {
+          if (seq !== loadSeq || activeRecordId.value !== targetId) return
           summaryDegraded.value = true
         }),
-      loadDetail(),
-      getRecordLike(recordId.value)
+      loadDetail(targetId, seq),
+      getRecordLike(targetId)
         .then((res2) => {
+          if (seq !== loadSeq || activeRecordId.value !== targetId) return
           likeInfo.value = res2.data
         })
         .catch(() => {
@@ -1132,7 +1198,9 @@ async function load() {
         }),
     ])
   } catch (e: any) {
+    if (seq !== loadSeq) return
     points.value = []
+    activeRecordId.value = ''
     // 服务端归属校验为权威：403/1002 → 权限错误态（不做本地 userId 判断）
     if (e.status === 403 || e.code === 1002) {
       permError.value = true
@@ -1140,19 +1208,20 @@ async function load() {
       loadError.value = e.code ? `[${e.code}] ${e.message}` : e.message || '加载轨迹失败'
     }
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
 // 纯前端导出：generateGpx → Blob(application/gpx+xml) → objectURL → a[download] 点击 → revoke。
 // 按钮已按 points.length 门控；真实浏览器下载点击不跑（type-check + build + 单测承载，TASK-213 口径）。
 function exportGpx() {
-  const xml = generateGpx(points.value, { name: `record-${recordId.value}` })
+  const loadedId = activeRecordId.value
+  const xml = generateGpx(points.value, { name: `record-${loadedId}` })
   const blob = new Blob([xml], { type: 'application/gpx+xml' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = `record-${recordId.value}.gpx`
+  a.download = `record-${loadedId}.gpx`
   a.click()
   URL.revokeObjectURL(url)
 }
@@ -1160,6 +1229,9 @@ function exportGpx() {
 /** 点赞切换（TASK-236）：与动态流同构，点击一键点赞/取消，成功后以服务端计数同步本地态 */
 async function toggleLike() {
   if (likeLoading.value) return
+  const targetId = activeRecordId.value
+  const expectedSeq = loadSeq
+  if (!targetId) return
   if (!loggedIn.value) {
     message.warning('请先登录')
     return
@@ -1171,9 +1243,11 @@ async function toggleLike() {
   likeLoading.value = true
   try {
     const isLiked = likeInfo.value?.liked
-    const res = isLiked ? await unlikeRecord(recordId.value) : await likeRecord(recordId.value)
+    const res = isLiked ? await unlikeRecord(targetId) : await likeRecord(targetId)
+    if (activeRecordId.value !== targetId || expectedSeq !== loadSeq) return
     likeInfo.value = res.data
   } catch (e: any) {
+    if (activeRecordId.value !== targetId || expectedSeq !== loadSeq) return
     message.error(
       e.code === 6001
         ? '[6001] 未通过校验的记录不可点赞'
@@ -1182,15 +1256,26 @@ async function toggleLike() {
           : (e.message || '操作失败'),
     )
   } finally {
-    likeLoading.value = false
+    if (expectedSeq === loadSeq) likeLoading.value = false
   }
 }
+
+watch(
+  () => route.query.id,
+  (id) => {
+    const nextId = id == null ? '' : String(id)
+    if (!nextId) return
+    if (nextId === recordId.value && nextId === activeRecordId.value) return
+    recordId.value = nextId
+    void load()
+  },
+)
 
 onMounted(() => {
   // recordId 取自路由 query（对齐 verdict 页范式）
   if (route.query.id) {
     recordId.value = String(route.query.id)
-    load()
+    void load()
   }
 })
 </script>

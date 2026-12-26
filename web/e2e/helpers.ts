@@ -78,10 +78,11 @@ export async function installRouteMocks(page: Page, ctx: ApiCtx, stores: Stores)
   await page.route('**/user/api/**', (route) => handleUser(route, ctx, stores))
   // TASK-272：赛段请求面（mapmatch 赛段列表/匹配 + leaderboard 赛段榜）由 route-mock 承接，
   // 命中分支即无真实网络；未映射分支仍记入 ctx.unmocked 断言兜底（见 handleMapmatch 等）
-  await page.route(/\/mapmatch\/segments(?:\/match)?(?:\?.*)?$/, (route) => handleMapmatch(route, ctx))
+  await page.route(/\/mapmatch\/segments(?:\/(?:match|\d+\/versions))?(?:\?.*)?$/, (route) => handleMapmatch(route, ctx))
   // TASK-274：轨迹纠偏对比请求面由 route-mock 承接（命中分支即无真实网络）
   await page.route('**/mapmatch/match/compare*', (route) => handleMapmatch(route, ctx))
   await page.route('**/leaderboard/api/leaderboard/segments/**', (route) => handleLeaderboardSegments(route, ctx))
+  await page.route('**/leaderboard/api/leaderboard/records/*/segments', (route) => handleRecordSegments(route, ctx))
   // TASK-275：跑团团队里程榜请求面由 route-mock 承接（命中分支即无真实网络）
   await page.route('**/leaderboard/api/leaderboard/clubs*', (route) => handleLeaderboardClubs(route, ctx))
   // TASK-276：跑团成员贡献明细（clubs/{id}/contributions）单独承接——通配 clubs* 的 * 不跨路径分隔符，
@@ -96,6 +97,7 @@ export async function installRouteMocks(page: Page, ctx: ApiCtx, stores: Stores)
     const prefixMocked = p.startsWith('/mapmatch/segments')
       || p.startsWith('/mapmatch/match/compare')
       || p.startsWith('/leaderboard/api/leaderboard/segments/')
+      || p.startsWith('/leaderboard/api/leaderboard/records/')
       || p.startsWith('/leaderboard/api/leaderboard/clubs')
     if (!p.startsWith('/record/api/') && !p.startsWith('/user/api/') && !prefixMocked) {
       ctx.unhandled.push(`${req.method()} ${p}`)
@@ -231,11 +233,37 @@ async function handleMapmatch(route: Route, ctx: ApiCtx): Promise<void> {
     route.fulfill(ok(SEGMENT_MATCH_FIXTURES))
     return
   }
+  if (/^\/mapmatch\/segments\/\d+\/versions$/.test(p) && method === 'GET') {
+    route.fulfill(ok([2, 1]))
+    return
+  }
   if (p === '/mapmatch/match/compare' && method === 'POST') {
     route.fulfill(ok(TRACK_COMPARE_FIXTURE))
     return
   }
   ctx.unmocked.push(`${method} ${p}`)
+  route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ code: 9999, message: 'mock unmapped: ' + p }) })
+}
+
+/** 单条记录的正式赛段成绩默认夹具；专项 E2E 可安装更靠前路由覆盖特定记录。 */
+async function handleRecordSegments(route: Route, ctx: ApiCtx): Promise<void> {
+  const req = route.request()
+  const p = new URL(req.url()).pathname
+  const match = p.match(/^\/leaderboard\/api\/leaderboard\/records\/(\d+)\/segments$/)
+  if (match && req.method() === 'GET') {
+    route.fulfill(ok({
+      recordId: Number(match[1]),
+      recordVersion: 1,
+      eligible: true,
+      ineligibleReason: null,
+      ineligibleMessage: null,
+      status: 'VERIFIED',
+      pending: false,
+      segments: [],
+    }))
+    return
+  }
+  ctx.unmocked.push(`${req.method()} ${p}`)
   route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ code: 9999, message: 'mock unmapped: ' + p }) })
 }
 

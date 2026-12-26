@@ -26,7 +26,15 @@
           初判为“未通过”，经申诉终审已改判通过；原申诉理由与终判理由仍保留在下方。
         </p>
 
-        <div class="mt-3">
+        <div v-if="initialBusinessReasonLabel" class="mt-3" data-testid="initial-business-reason">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-medium">初判业务原因</span>
+            <a-tag :color="initialBusinessReasonTone">{{ initialBusinessReasonLabel }}</a-tag>
+          </div>
+          <p class="mt-1 text-xs text-gray-600">{{ initialBusinessReasonNote }}</p>
+        </div>
+
+        <div v-if="decisionReasons.length || !initialBusinessReasonLabel" class="mt-3">
           <div class="font-medium mb-1">{{ decisionReasonHeading }}</div>
           <ul v-if="decisionReasons.length" class="space-y-2">
             <li v-for="reason in decisionReasons" :key="`${reason.rule}-${reason.level}`" class="text-sm">
@@ -76,7 +84,7 @@
           </div>
           <div v-if="finalAppealStatus" class="mt-3 p-3 border border-gray-200 rounded bg-white">
             <div class="font-medium">终判结果：{{ appealFinalLabel }}</div>
-            <div v-if="appeal?.recheckResult" class="mt-1">
+            <div v-if="appeal?.recheckResult" class="mt-1" data-testid="final-decision-reason">
               <span class="text-gray-500">终判理由：</span>{{ appeal.recheckResult }}
             </div>
             <div v-else class="mt-1 text-orange-600">终判理由暂不可查，请稍后刷新。</div>
@@ -150,7 +158,13 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router/auto'
 import RecordFlowSteps from '@/components/RecordFlowSteps.vue'
 import { getVerifyResult, submitAppeal, likeRecord, unlikeRecord, getRecordLike, getRecordAppeal, getRecordDetail, type VerificationResultDTO, type LikeDTO, type RecordAppealDTO } from '@/api/client'
-import { buildRecordFlow, verdictLabel as formatVerdictLabel } from '@/utils/record-flow'
+import {
+  buildRecordFlow,
+  businessReasonNote,
+  businessReasonTone,
+  resolveBusinessReasonLabel,
+  verdictLabel as formatVerdictLabel,
+} from '@/utils/record-flow'
 
 const route = useRoute()
 const router = useRouter()
@@ -177,8 +191,15 @@ const appealExists = computed(() => appeal.value?.status != null)
 const finalAppealStatus = computed(() => appeal.value?.status === 1 || appeal.value?.status === 2)
 const overturned = computed(() => verifyResult.value?.initialVerdict === 2 && verifyResult.value?.verdict === 1)
 const decisionReasons = computed(() => verifyResult.value?.decisionReasons || [])
+const initialBusinessReasonLabel = computed(() => resolveBusinessReasonLabel(
+  verifyResult.value?.businessReasonCode,
+  verifyResult.value?.businessReasonLabel,
+))
+const initialBusinessReasonTone = computed(() => businessReasonTone(verifyResult.value?.businessReasonCode))
+const initialBusinessReasonNote = computed(() => businessReasonNote(verifyResult.value?.businessReasonCode))
 
 const decisionReasonHeading = computed(() => {
+  if (initialBusinessReasonLabel.value) return '初判规则明细'
   if (verifyResult.value?.verdict === 2) return '未通过的原因'
   if (overturned.value) return '初判未通过的原因'
   if (verifyResult.value?.verdict === 1) return '判定依据'
@@ -218,6 +239,8 @@ const flowSteps = computed(() => buildRecordFlow({
   initialVerdict: verifyResult.value?.initialVerdict,
   appealStatus: appeal.value?.status,
   contributionState: contributionState.value,
+  businessReasonCode: verifyResult.value?.businessReasonCode,
+  businessReasonLabel: verifyResult.value?.businessReasonLabel,
 }))
 
 function formatWhen(value?: string): string {
