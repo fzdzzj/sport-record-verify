@@ -142,6 +142,26 @@ class R5OffRoadRuleTest {
     }
 
     @Test
+    void 离路比例边界_数据库六位小数回读_110点0点55仍为SOFT() {
+        MapMatchApi dbDecimalApi = new MapMatchApi() {
+            @Override
+            public com.sportverify.common.result.Result<MapMatchResultDTO> match(MapMatchRequestDTO request) {
+                return com.sportverify.common.result.Result.success(new MapMatchResultDTO(
+                        0.45, 0.55, 37.592313212002516, 120.59345074866172, 200, 200, 200, "ds-test"));
+            }
+        };
+        R5OffRoadRule rule = new R5OffRoadRule(dbDecimalApi);
+        R5OffRoadRule.Evaluation evaluation = rule.evaluateWithEvidence(toEnginePoints(trackPoints(5)), rules());
+        assertThat(evaluation.outcome()).isEqualTo("HIT");
+        RuleHit hit = evaluation.hit();
+        assertThat(hit).isNotNull();
+        assertThat(hit.getRule()).isEqualTo("R5_OFFROAD");
+        assertThat(hit.getLevel()).isEqualTo(RuleLevel.SOFT);
+        assertThat(hit.getDetail()).isEqualTo(
+                "off-road ratio 0.55 over 110/200 points, avg 38m, max 121m");
+    }
+
+    @Test
     void 阈值等值_0点50不命中_0点80仍为SOFT() {
         R5OffRoadRule softBoundary = new R5OffRoadRule(stubApi(0.50, null));
         assertThat(softBoundary.evaluate(toEnginePoints(trackPoints(20)), rules(), threshold())).isNull();

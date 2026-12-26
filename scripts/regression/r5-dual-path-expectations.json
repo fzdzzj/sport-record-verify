@@ -1,0 +1,360 @@
+{
+  "schemaVersion": 1,
+  "kind": "sports-r5-dual-path-expectations",
+  "phase": "PRE_STACK_PREREGISTERED",
+  "generatedAt": "2026-12-26T05:44:05.481Z",
+  "title": "sar-paired-t04-s04 R5 双路径预注册期望：原始 JSON 精度直调 vs DECIMAL(10,6) 回读 verify",
+  "scope": "Sports 收尾项 C：两条独立、版本化的 R5 回归期望。不修改原 expected-table.json、原 730/731 日志或旧证据目录；不在本工作树运行新候选实栈或 54 条实采。",
+  "baseline": {
+    "worktree": "D:/code/sports-abc-c-20261226",
+    "branch": "test/r5-dual-expectations-20261226",
+    "commit": "bcb70435ccab3cf39011399a1370dc77d0a0e1d9"
+  },
+  "preregisteredFrom": {
+    "root": "D:/code/sports-independent-recheck-20261226",
+    "readOnly": true,
+    "files": [
+      {
+        "path": "REPORT.md",
+        "bytes": 26648,
+        "sha256": "e5c8b4d526dbc3991391c0822e084ceb4bd7839e826673ff0759b1e4a9bba844",
+        "role": "独立复核报告 §5（配对回放/逐点阈值）与 §6（实际导入边集 7,676 / 55 track 及 roadDatasetId 建议）"
+      },
+      {
+        "path": "results/r5/replay-summary.json",
+        "bytes": 12603,
+        "sha256": "1a4d009c9634b0fede30f20fcd8d34168718d577be8e11e52f1626ab0e097ae3",
+        "role": "8 次配对回放：原始精度 3×full+1×sampled，DB 回读 3×full+1×sampled"
+      },
+      {
+        "path": "results/r5/precision-delta-summary.json",
+        "bytes": 1467,
+        "sha256": "4a48e75ad347396b017c271e3fcf55db43fd7fab08981e288d3927ffecc3904b",
+        "role": "200 点距离变化与唯一跨阈值点 sampleIndex=70 / seq=616"
+      },
+      {
+        "path": "inputs/b-regression/results/expected-table.json",
+        "bytes": 194160,
+        "sha256": "702cf0fe975d11864045311acb2c82ba3fdd29b0c5f9db66ffd1cb5a7b04942b",
+        "role": "原冻结期望表（仅原精度 89/111；保持不动）"
+      },
+      {
+        "path": "inputs/b-regression/results/regression-result.json",
+        "bytes": 795141,
+        "sha256": "ce7a279c4ec98a234b3ab6f942b97b827204c0cc3317b972c61cfeb6bf1e4a87",
+        "role": "旧实采 54 场景 53 通过、731 断言 730 通过；verify 实际 110/0.55 保留"
+      },
+      {
+        "path": "inputs/b-regression/results/raw-assertions.json",
+        "bytes": 659193,
+        "sha256": "52ba47836ce2d2ff46ce908089262da153a04ff1ae776e68a2e7d578e5819719",
+        "role": "唯一失败断言 sar-paired-t04-s04:API_R5_HIT_DETAIL 的原始 expected/actual"
+      },
+      {
+        "path": "inputs/b-regression/results/road-network-import.json",
+        "bytes": 2496,
+        "sha256": "374c0c02d6a47c69b6d70c6b06381c1f896d826a6c467e3d637acbaba942f542",
+        "role": "固定 OSM 7,676 边、track 55、468,972 m 的实际导入记录"
+      },
+      {
+        "path": "scripts/b-regression/run-regression.mjs",
+        "bytes": 45734,
+        "sha256": "c236fd547de3d509683161f9c0a0e713b12ab582982e207a9b824b51ce5024d9",
+        "role": "旧回归 runner（只读参考；不在本次修改）"
+      },
+      {
+        "path": "scripts/b-regression/lib.mjs",
+        "bytes": 15844,
+        "sha256": "d8550f9097ccb7eaa984f802ec246175caa46b956c35d5a7220290bbc67e41c0",
+        "role": "旧回归 lib（R5 hardness 阈值、采样 thinExact、预测函数）"
+      }
+    ]
+  },
+  "oldEvidenceInvariants": {
+    "description": "以下为旧证据原样读数，仅用于证明旧 730/731 与旧期望表未被 Phase C 改写。",
+    "regression": {
+      "scenariosTotal": 54,
+      "scenariosPassed": 53,
+      "scenariosFailed": 1,
+      "assertionsTotal": 731,
+      "assertionsPassed": 730,
+      "assertionsFailed": 1
+    },
+    "onlyFailedAssertion": {
+      "id": "sar-paired-t04-s04:API_R5_HIT_DETAIL",
+      "expectedContains": "off-road ratio 0.56 over 111/200 points",
+      "expectedLevel": "SOFT",
+      "actualDetail": "off-road ratio 0.55 over 110/200 points, avg 38m, max 121m",
+      "actualLevel": "SOFT"
+    },
+    "verifiedR5DetailFromOldRun": "off-road ratio 0.55 over 110/200 points, avg 38m, max 121m",
+    "directMapmatchOldRun": {
+      "sampledPoints": 200,
+      "totalPoints": 1755,
+      "matchedRatio": 0.445,
+      "offRoadRatio": 0.555,
+      "samplesWithNearbyRoad": 200
+    },
+    "oldExpectedR5Outcome": "HIT",
+    "oldExpectedR5Level": "SOFT"
+  },
+  "fixture": {
+    "scenarioId": "sar-paired-t04-s04",
+    "sha256": "398dd21482a3198ecdf1615b0ef23e04ebd0f08ffc82d24ed9ab1ff22bf1e2ec",
+    "bytes": 4399600,
+    "originalPoints": 1755,
+    "frozenExpectedTable": {
+      "path": "inputs/b-regression/results/expected-table.json",
+      "sha256": "702cf0fe975d11864045311acb2c82ba3fdd29b0c5f9db66ffd1cb5a7b04942b"
+    }
+  },
+  "sampling": {
+    "maxSampledPoints": 200,
+    "originalPoints": 1755,
+    "formula": "floor(i*(n-1)/(200-1))",
+    "formulaDetail": "i = 0..199, n = 1755",
+    "sampledCount": 200,
+    "uniqueIndexCount": 200,
+    "firstIndex": 0,
+    "lastIndex": 1754,
+    "sampledSeqSha256": "4b84714ae2bc5026478171bee5db5d544ce50fd5edbb2041d3fd7bdba8ed74a6",
+    "sampledCoordinatesOriginalSha256": "e0bb3a7b1da576e7b81257473393e0edfcf6f40ff8334ba516ab06c456390035",
+    "sampledCoordinatesDbSha256": "48f1fe13d10c18dafa82bfac520fc5e18bbfc15237e5501131def6f0e53f2f09"
+  },
+  "oldReplayRequestHashes": {
+    "originalFull": {
+      "bytes": 126637,
+      "sha256": "23bf65a07be0281fb76727e9a8c79f54c031234323ff8cc4826f72b85262e4b1"
+    },
+    "originalSampled": {
+      "bytes": 14436,
+      "sha256": "842f3e420ec14d94ab09a814937a0b9aa75cb18cd75e08f371959cd32e8f4868"
+    },
+    "dbFull": {
+      "bytes": 112589,
+      "sha256": "2581451907caf503151ffa0b2ae34bcc4dca24e649e445549b8aef8b3ac6d384"
+    },
+    "dbSampled": {
+      "bytes": 12850,
+      "sha256": "9ffaba9196708e72a06444fa64472243f6621c48273c56b7cc337590dd4ca017"
+    }
+  },
+  "road": {
+    "sourceOsmSha256": "6fb0f544fe1abae17079210f476905077465f1bb7c016e280c785572ebbb002f",
+    "sourceOsmBytes": 5266156,
+    "sourceOsmLegacyDatasetVersion": "sha256:6fb0f544fe1abae17079210f476905077465f1bb7c016e280c785572ebbb002f",
+    "edgeSetDigest": "70adbed0a66dc9d8d5d8874ea7052b19253ca7bddb249b4412ca8755962dc5af",
+    "roadDatasetId": "sports-roadnet:v1:70adbed0a66dc9d8d5d8874ea7052b19253ca7bddb249b4412ca8755962dc5af",
+    "edgeCount": 7676,
+    "distinctWayCount": 7676,
+    "trackEdgeCount": 55,
+    "totalMeters": 468972,
+    "contract": {
+      "status": "B 并行实现（fix/road-dataset-id-20261226）在基线 bcb7043 尚未合并；本文件按任务约定预注册最终字段名。",
+      "verifyFields": [
+        "roadDatasetId",
+        "sourceOsmSha256"
+      ],
+      "mapmatchFields": [
+        "roadDatasetId",
+        "sourceOsmSha256"
+      ],
+      "evidenceFields": [
+        "roadDatasetId",
+        "sourceOsmSha256"
+      ],
+      "legacyFieldInOldReplay": "roadDatasetVersion",
+      "adaptationRule": "若 B 合并后字段架构最终有变，主 Agent 只做字段适配并记录，不篡改本预注册的 roadDatasetId/sourceOsmSha256 值与两条路径数值。"
+    }
+  },
+  "r5Rule": {
+    "minPoints": 5,
+    "softThreshold": 0.5,
+    "hardThreshold": 0.8,
+    "snapThresholdMeters": 25,
+    "searchRadiusMeters": 300,
+    "comparison": "offRoadRatio strictly greater than threshold; (0.5, 0.8] => HIT SOFT",
+    "derivedOriginal": "0.555 in (0.5, 0.8] => HIT SOFT; detail ratio 0.56",
+    "derivedDb": "0.55 in (0.5, 0.8] => HIT SOFT; detail ratio 0.55"
+  },
+  "paths": [
+    {
+      "id": "direct-original-precision",
+      "title": "原始 JSON 精度直调 mapmatch",
+      "input": {
+        "precision": "original-json-double",
+        "description": "固定夹具 1755 点未落库，按冻结顺序采样 200 点后直接 POST mapmatch",
+        "originalPoints": 1755,
+        "sampled": 200
+      },
+      "mapmatch": {
+        "httpStatus": 200,
+        "code": 0,
+        "sampled": 200,
+        "matched": 89,
+        "offRoad": 111,
+        "matchedRatio": 0.445,
+        "offRoadRatio": 0.555,
+        "avgOffRoadDistanceMeters": 37.59210750587087,
+        "maxOffRoadDistanceMeters": 120.5492555578243,
+        "samplesWithNearbyRoad": 200
+      },
+      "r5": {
+        "outcome": "HIT",
+        "level": "SOFT",
+        "detailContains": "off-road ratio 0.56 over 111/200 points, avg 38m, max 121m",
+        "detailMustNotContain": [
+          "off-road ratio 0.55 over 110/200 points"
+        ]
+      },
+      "business": {
+        "status": 3,
+        "verdict": 2,
+        "verdictName": "REJECTED",
+        "score": 70,
+        "businessReasonCode": "RULE_HIT",
+        "businessReasonLabel": "规则确实命中",
+        "terminalPhase": "initial",
+        "ruleOutcomes": {
+          "R1_SPEED": "NO_HIT",
+          "R2_ACCEL": "NO_HIT",
+          "R3_STAY": "NO_HIT",
+          "R4_DISTANCE": "HIT",
+          "R5_OFFROAD": "HIT"
+        },
+        "hits": [
+          {
+            "rule": "R4_DISTANCE",
+            "level": "SOFT"
+          },
+          {
+            "rule": "R5_OFFROAD",
+            "level": "SOFT"
+          }
+        ]
+      },
+      "evidenceBasis": {
+        "oldReplayCalls": {
+          "originalFull": 3,
+          "originalSampled": 1
+        },
+        "derivedDisplay": "0.56",
+        "derivedDetailFragment": "off-road ratio 0.56 over 111/200 points",
+        "note": "独立报告 §5.2 原始精度回放：matched 89 / offRoad 111。不得用 DB 回读的 110/0.55 冒充或改写此路径。"
+      }
+    },
+    {
+      "id": "verify-db-decimal-10-6",
+      "title": "数据库 DECIMAL(10,6) 回读点经真实 verify",
+      "input": {
+        "precision": "DECIMAL(10,6)",
+        "description": "固定夹具 1755 点落库为 DECIMAL(10,6) 后回读（仅 lat/lng 六位小数），经真实 verify-service -> mapmatch 审核",
+        "originalPoints": 1755,
+        "sampled": 200
+      },
+      "mapmatch": {
+        "httpStatus": 200,
+        "code": 0,
+        "sampled": 200,
+        "matched": 90,
+        "offRoad": 110,
+        "matchedRatio": 0.45,
+        "offRoadRatio": 0.55,
+        "avgOffRoadDistanceMeters": 37.592313212002516,
+        "maxOffRoadDistanceMeters": 120.59345074866172,
+        "samplesWithNearbyRoad": 200
+      },
+      "r5": {
+        "outcome": "HIT",
+        "level": "SOFT",
+        "detailContains": "off-road ratio 0.55 over 110/200 points, avg 38m, max 121m",
+        "detailMustNotContain": [
+          "off-road ratio 0.56 over 111/200 points"
+        ]
+      },
+      "business": {
+        "status": 3,
+        "verdict": 2,
+        "verdictName": "REJECTED",
+        "score": 70,
+        "businessReasonCode": "RULE_HIT",
+        "businessReasonLabel": "规则确实命中",
+        "terminalPhase": "initial",
+        "ruleOutcomes": {
+          "R1_SPEED": "NO_HIT",
+          "R2_ACCEL": "NO_HIT",
+          "R3_STAY": "NO_HIT",
+          "R4_DISTANCE": "HIT",
+          "R5_OFFROAD": "HIT"
+        },
+        "hits": [
+          {
+            "rule": "R4_DISTANCE",
+            "level": "SOFT"
+          },
+          {
+            "rule": "R5_OFFROAD",
+            "level": "SOFT"
+          }
+        ]
+      },
+      "evidenceBasis": {
+        "oldReplayCalls": {
+          "dbFull": 3,
+          "dbSampled": 1
+        },
+        "derivedDisplay": "0.55",
+        "derivedDetailFragment": "off-road ratio 0.55 over 110/200 points",
+        "dbLatLngSqlType": "DECIMAL(10,6)",
+        "precisionInput": {
+          "pointsOriginal": 1755,
+          "pointsDb": 1755,
+          "seqOrderIdentical": true,
+          "tsIdentical": true,
+          "maxAbsLatDiffDeg": 4.999000040584178e-7,
+          "maxAbsLngDiffDeg": 4.998000093792143e-7,
+          "maxMismatchAgainstOriginalToFixed6": 0,
+          "onlyChangedFields": [
+            "lat",
+            "lng"
+          ],
+          "changedScale": "original JSON double precision -> 6 decimal places"
+        },
+        "sampledCoordinateDeltas": {
+          "sampled": 200,
+          "anyDistanceChanged": 200,
+          "maxAbsDeltaMeters": 0.067314002,
+          "meanAbsDeltaMeters": 0.025012857709999996
+        },
+        "thresholdCrossing": {
+          "count": 1,
+          "sampleIndex": 70,
+          "seq": 616,
+          "originalDistanceMeters": 25.002757162,
+          "dbDistanceMeters": 24.985165409,
+          "deltaMeters": -0.017591752,
+          "deltaMagnitudeMm": 17.591752,
+          "originalMatched": false,
+          "dbMatched": true,
+          "originalLat": "38.1034429092",
+          "originalLng": "-78.7828107923",
+          "dbLat": "38.103443",
+          "dbLng": "-78.782811"
+        },
+        "notADynamicTolerance": true,
+        "note": "DECIMAL(10,6)、仅 sampleIndex=70/seq=616 跨 25m 阈值、17.591752mm 是证据依据，不是动态容差；verify 实采 110/0.55 必须如实断言，不得改写为 111/0.56。"
+      }
+    }
+  ],
+  "consumption": {
+    "oldEvidenceCommand": "node scripts/regression/validate-r5-evidence.mjs --old-replay <independent-root>/results/r5/replay-summary.json",
+    "newCandidateCommand": "node scripts/regression/validate-r5-evidence.mjs --evidence <dual-path-evidence-bundle.json>",
+    "newCandidateNote": "主 Agent 合并 A/B/C/D 后，对新候选 54 条实采分别按 paths 断言（两条路径必须同时通过），其余 53 条照旧；原 730/731 日志与原 expected-table 保持不动，不覆盖为全绿。新候选证据包 schema 见 scripts/regression/README.md。",
+    "notRunByPhaseC": [
+      "Docker / 启动实栈",
+      "新候选 54 条实采",
+      "全仓构建",
+      "E2E"
+    ]
+  }
+}
