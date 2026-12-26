@@ -82,6 +82,8 @@ public class VerifyEngine {
         List<RuleHit> hits = new ArrayList<>();
         Map<String, String> outcomes = new LinkedHashMap<>();
         String roadDatasetVersion = null;
+        String roadDatasetId = null;
+        String sourceOsmSha256 = null;
         if (pre.isSuspicious()) {
             // 规范场景「高漂移比例记软证据」：driftRatio > 30% 记 PREPROCESS_SUSPICIOUS
             hits.add(new RuleHit("PREPROCESS_SUSPICIOUS", RuleLevel.SOFT,
@@ -100,6 +102,8 @@ public class VerifyEngine {
                     hit = evaluation.hit();
                     outcomes.put(rule.code(), evaluation.outcome());
                     roadDatasetVersion = evaluation.roadDatasetVersion();
+                    roadDatasetId = evaluation.roadDatasetId();
+                    sourceOsmSha256 = evaluation.sourceOsmSha256();
                 } else if (pre.getValidPoints().size() < 2) {
                     outcomes.put(rule.code(), "SKIPPED_TOO_FEW_POINTS");
                     continue;
@@ -145,6 +149,8 @@ public class VerifyEngine {
                                 .divide(BigDecimal.valueOf(pre.getSampleSpanMillis()), 4, RoundingMode.HALF_UP))
                 .engineVersion(ENGINE_VERSION)
                 .roadDatasetVersion(roadDatasetVersion)
+                .roadDatasetId(roadDatasetId)
+                .sourceOsmSha256(sourceOsmSha256)
                 .ruleOutcomes(outcomes)
                 .hits(hits)
                 .preprocess(pre)

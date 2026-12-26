@@ -26,6 +26,36 @@ COMMENT ON COLUMN road_edge.road_level   IS '道路等级：1=高速/快速 2=�
 COMMENT ON COLUMN road_edge.geom         IS '道路折线 LINESTRING(WGS84)，匹配时 ST_DWithin 走 GIST 索引预筛候选边';
 
 -- ============================================================
+-- 路网数据集元数据（路网身份拆分，与 road_edge 同一影子表事务原子切换）
+--   road_dataset_id   = 'sports-roadnet:v1:' + SHA-256(规范化实际边集 TSV UTF-8)
+--   source_osm_sha256 = 原始 OSM XML 文件字节的 SHA-256（裸 64 位小写 hex，不带 sha256: 前缀）
+-- 规范化：每条 road_edge 一行 TSV（TAB 分隔）：osm_way_id、highway_type、road_level、ST_AsText(geom)，
+-- 按 (osm_way_id ASC, highway_type COLLATE "C" ASC, road_level ASC,
+--     ST_AsText(geom) COLLATE "C" ASC) 全序排序，LF 连接且末尾 LF。
+-- 导入脚本先写 road_dataset_metadata_staging，再与 road_dataset_metadata 影子表互换。
+-- 单行表：singleton 恒为 TRUE（主键 + CHECK 保证至多一行；空表表示旧库回退路径）。
+-- ============================================================
+CREATE TABLE IF NOT EXISTS road_dataset_metadata (
+    singleton          BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    road_dataset_id    TEXT NOT NULL CHECK (road_dataset_id ~ '^sports-roadnet:v1:[0-9a-f]{64}$'),
+    source_osm_sha256  VARCHAR(64) NOT NULL CHECK (source_osm_sha256 ~ '^[0-9a-f]{64}$'),
+    edge_count         BIGINT NOT NULL CHECK (edge_count >= 0),
+    track_count        BIGINT NOT NULL CHECK (track_count >= 0),
+    total_meters       DOUBLE PRECISION,
+    importer           TEXT NOT NULL,
+    imported_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+COMMENT ON TABLE road_dataset_metadata IS
+    '当前 road_edge 边集的身份：road_dataset_id 是实际边集内容摘要，source_osm_sha256 是原始 OSM 文件哈希（仅溯源），随影子表原子切换';
+COMMENT ON COLUMN road_dataset_metadata.road_dataset_id IS
+    '实际路网 ID：sports-roadnet:v1: + SHA-256(规范化边集 TSV UTF-8)';
+COMMENT ON COLUMN road_dataset_metadata.source_osm_sha256 IS
+    '原始 OSM XML 文件字节 SHA-256，裸 64 位小写十六进制（与 API/证据的 sourceOsmSha256 一致）';
+COMMENT ON COLUMN road_dataset_metadata.track_count IS
+    'highway_type=track 的边数（旧 7,621 边为 0；候选 7,676 边为 55）';
+
+-- ============================================================
 -- 赛段表（TASK-272 路段挑战与赛段刷榜）：一行 = 一个挑战赛段（KOM 空间主体）
 -- 与 road_edge 同库（road_db）同坐标系（WGS84 经纬度），幂等可重跑
 -- ============================================================

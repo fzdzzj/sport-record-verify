@@ -36,7 +36,12 @@ public class VerdictResult {
     private String ruleVersion;
     private String engineVersion;
     private String ruleSnapshot;
+    /** 旧字段兼容镜像（新导入为实际 ID；旧库可能仍是旧表注释后缀，含旧源哈希形态）。 */
     private String roadDatasetVersion;
+    /** 实际路网边集 ID（sports-roadnet:v1:&lt;64hex&gt;），透传自 mapmatch，不本地重算。 */
+    private String roadDatasetId;
+    /** 原始 OSM 文件 SHA-256（裸 64 位 hex），透传自 mapmatch，仅作溯源。 */
+    private String sourceOsmSha256;
     private Map<String, String> ruleOutcomes;
 
     /** 命中规则证据列表（含 PREPROCESS_SUSPICIOUS 软证据） */

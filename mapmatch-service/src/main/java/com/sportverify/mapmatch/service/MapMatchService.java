@@ -15,6 +15,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 道路拓扑匹配服务（最近边投影 + 偏离度计算，见 ADR-0006）。
@@ -45,7 +46,32 @@ import java.util.List;
 @Service
 @RequiredArgsConstructor
 public class MapMatchService {
-    private static final String DATASET_VERSION_PREFIX = "sports-dataset:";
+    /** 探测新元数据表是否存在：旧库没有该表时不能让 REPEATABLE_READ 只读事务因缺表而中止。 */
+    private static final String ROAD_DATASET_METADATA_REGCLASS_SQL =
+            "SELECT to_regclass('road_dataset_metadata')::text";
+
+    /** 新元数据行（与 road_edge 同一事务/同一影子表原子切换，必须在同一快照内读取）。 */
+    private static final String ROAD_DATASET_METADATA_SQL =
+            "SELECT road_dataset_id, source_osm_sha256 FROM road_dataset_metadata LIMIT 1";
+
+    /** 旧库的旧表注释（仅用于兼容回退）。 */
+    private static final String ROAD_EDGE_COMMENT_SQL =
+            "SELECT obj_description('road_edge'::regclass, 'pg_class')";
+
+    /**
+     * 旧库回退：没有新元数据表/行时，从当前 road_edge 实际边集按规范重算实际 ID。
+     * 与 scripts/mapmatch/import-road-network.sh 的摘要 SQL 同口径：全序键
+     * (osm_way_id ASC, highway_type COLLATE "C" ASC, road_level ASC,
+     * ST_AsText(geom) COLLATE "C" ASC)，每行 TSV（四个字段以 TAB 分隔），LF 连接且非空边集
+     * 保留末尾 LF，UTF-8 SHA-256。
+     */
+    private static final String CANONICAL_ROAD_DATASET_ID_SQL =
+            "SELECT 'sports-roadnet:v1:' || encode(sha256(convert_to("
+                    + "COALESCE(string_agg(osm_way_id::text || E'\\t' || highway_type || E'\\t' || road_level::text "
+                    + "|| E'\\t' || ST_AsText(geom), E'\\n' ORDER BY osm_way_id ASC, "
+                    + "highway_type COLLATE \"C\" ASC, road_level ASC, ST_AsText(geom) COLLATE \"C\" ASC), '') "
+                    + "|| CASE WHEN count(*) > 0 THEN E'\\n' ELSE '' END, 'UTF8')), 'hex') "
+                    + "FROM road_edge";
 
     /** 纬度方向每度米数（WGS84 子午线弧长近似，全球变化 <0.5%，误差可忽略） */
     private static final double METERS_PER_DEG_LAT = 111_320.0;
@@ -118,21 +144,59 @@ public class MapMatchService {
         }
 
         int n = sampled.size();
-        String metadata = jdbcTemplate.queryForObject(
-                "SELECT obj_description('road_edge'::regclass, 'pg_class')", String.class);
-        String datasetVersion = metadata != null && metadata.startsWith(DATASET_VERSION_PREFIX)
-                ? metadata.substring(DATASET_VERSION_PREFIX.length()) : null;
+        RoadDataset dataset = resolveRoadDataset();
         MapMatchResultDTO result = new MapMatchResultDTO(
                 (double) matched / n,
                 (double) (n - matched) / n,
                 sumDist / n,
                 maxDist,
                 n,
-                raw.size(), samplesWithNearbyRoad, datasetVersion);
+                raw.size(), samplesWithNearbyRoad, dataset.legacyVersion(),
+                dataset.roadDatasetId(), dataset.sourceOsmSha256());
         log.info("匹配完成：total={}, sampled={}, matchedRatio={}, offRoadRatio={}, avgOffRoad={}m, maxOffRoad={}m",
                 raw.size(), n, result.getMatchedRatio(), result.getOffRoadRatio(),
                 String.format("%.1f", result.getAvgOffRoadDistance()), String.format("%.1f", result.getMaxOffRoadDistance()));
         return result;
+    }
+
+    /** 解析后的路网身份（从同一 REPEATABLE_READ 快照读取，或旧库从当前 road_edge 计算）。 */
+    private record RoadDataset(String roadDatasetId, String sourceOsmSha256, String legacyVersion) {
+    }
+
+    /**
+     * 读取当前路网身份：优先新元数据表（road_dataset_id 与 source_osm_sha256 独立）；
+     * 旧库只有表注释时回退解析注释，并从当前 road_edge 实际边集计算实际 ID，
+     * 绝不把旧注释里的源哈希当作实际 ID。旧 fixture 的 opaque 版本标签原样保留在旧字段。
+     */
+    private RoadDataset resolveRoadDataset() {
+        String metadataTable = jdbcTemplate.queryForObject(ROAD_DATASET_METADATA_REGCLASS_SQL, String.class);
+        if (metadataTable != null) {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(ROAD_DATASET_METADATA_SQL);
+            if (rows != null && !rows.isEmpty()) {
+                Map<String, Object> row = rows.get(0);
+                RoadDatasetIdentity.Metadata metadata = RoadDatasetIdentity.parseMetadata(
+                        asString(row.get("road_dataset_id")), asString(row.get("source_osm_sha256")));
+                if (metadata != null) {
+                    // 新导入的旧字段兼容镜像 = 实际 ID（表注释同样写 sports-dataset:<实际 ID>）。
+                    return new RoadDataset(metadata.roadDatasetId(), metadata.sourceOsmSha256(),
+                            metadata.roadDatasetId());
+                }
+                log.warn("road_dataset_metadata 行非法（ID/源 SHA 形态不符），回退表注释与 road_edge 计算");
+            }
+        }
+        String comment = jdbcTemplate.queryForObject(ROAD_EDGE_COMMENT_SQL, String.class);
+        RoadDatasetIdentity.ParsedComment parsed = RoadDatasetIdentity.parseComment(comment);
+        if (parsed.explicitRoadDatasetId() != null) {
+            return new RoadDataset(parsed.explicitRoadDatasetId(), parsed.sourceOsmSha256(),
+                    parsed.legacyVersion());
+        }
+        String actualId = jdbcTemplate.queryForObject(CANONICAL_ROAD_DATASET_ID_SQL, String.class);
+        String legacyVersion = parsed.legacyPrefixed() ? parsed.legacyVersion() : actualId;
+        return new RoadDataset(actualId, parsed.sourceOsmSha256(), legacyVersion);
+    }
+
+    private static String asString(Object value) {
+        return value == null ? null : value.toString();
     }
 
     /** 纠偏计数最小位移（米）：吸附位移不超过该值视为 GPS 噪声，不计纠偏. */

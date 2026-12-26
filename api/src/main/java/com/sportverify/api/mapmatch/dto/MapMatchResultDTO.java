@@ -44,7 +44,32 @@ public class MapMatchResultDTO implements Serializable {
 
     private Integer samplesWithNearbyRoad;
 
+    /**
+     * 旧字段（兼容镜像）：新导入时为实际 {@link #roadDatasetId}；
+     * 旧库/旧 fixture 的旧表注释下原样保留历史后缀（例如旧库的 {@code sha256:<hex>} 或
+     * {@code workflow-fixture-v1}）。它不等于实际路网 ID 或源 SHA，新代码不得用它作身份键。
+     */
     private String roadDatasetVersion;
+
+    /**
+     * 实际参与匹配的路网边集 ID：{@code sports-roadnet:v1:<64hex>}，来自
+     * road_dataset_metadata.road_dataset_id；旧库仅旧表注释时由当前 road_edge 边集按规范算出。
+     */
+    private String roadDatasetId;
+
+    /**
+     * 原始 OSM XML 文件字节的 SHA-256（裸 64 位小写十六进制，不带 sha256: 前缀）；
+     * 来自 road_dataset_metadata.source_osm_sha256 或旧表注释，仅作溯源，不参与匹配。
+     */
+    private String sourceOsmSha256;
+
+    /** 兼容旧 8 参构造（8 参调用方无需改动）；新字段默认为 null。 */
+    public MapMatchResultDTO(double matchedRatio, double offRoadRatio, double avgOffRoadDistance,
+                             double maxOffRoadDistance, int sampledPoints, int totalPoints,
+                             Integer samplesWithNearbyRoad, String roadDatasetVersion) {
+        this(matchedRatio, offRoadRatio, avgOffRoadDistance, maxOffRoadDistance, sampledPoints, totalPoints,
+                samplesWithNearbyRoad, roadDatasetVersion, null, null);
+    }
 
     public MapMatchResultDTO(double matchedRatio, double offRoadRatio, double avgOffRoadDistance,
                              double maxOffRoadDistance, int sampledPoints, int totalPoints) {
