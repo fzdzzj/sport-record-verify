@@ -1,6 +1,7 @@
 package com.sportverify.api.mapmatch;
 
 import com.sportverify.api.mapmatch.dto.SegmentEffortDTO;
+import com.sportverify.api.mapmatch.dto.SegmentDTO;
 import com.sportverify.api.mapmatch.dto.SegmentMatchRequestDTO;
 import com.sportverify.common.result.Result;
 import org.springframework.cloud.openfeign.FeignClient;
@@ -18,4 +19,8 @@ public interface SegmentMatchApi {
 
     @GetMapping("/{id}/version")
     Result<Long> currentVersion(@PathVariable("id") long segmentId);
+
+    /** 读取赛段元数据（名称等）；赛段不存在时 data 为 null。 */
+    @GetMapping("/{id}")
+    Result<SegmentDTO> segment(@PathVariable("id") long segmentId);
 }

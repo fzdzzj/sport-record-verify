@@ -610,6 +610,8 @@ export interface SegmentLeaderboardDTO {
   verified?: boolean
   segmentVersion?: number | null
   segmentLengthMeters?: number | null
+  /** 正式成绩对应的记录 ID；历史自报条目缺省或为 0。 */
+  recordId?: number | null
   rank: number
   userId: number
   nickname: string
@@ -636,6 +638,40 @@ export async function getSegmentLeaderboard(
   version?: number,
 ): Promise<Result<SegmentLeaderboardDTO[]>> {
   return api.get(`/leaderboard/api/leaderboard/segments/${segmentId}`, { params: { size, version } })
+}
+
+// ===== 单条记录的赛段正式成绩（服务端当前版本判定） =====
+export type RecordSegmentResultStatus = 'VERIFIED' | 'PENDING' | 'INELIGIBLE' | 'DISABLED'
+
+export interface RecordSegmentResultItemDTO {
+  segmentId: number
+  segmentName?: string | null
+  /** 该成绩对应的赛段定义版本（活动开始时的有效版本）。 */
+  segmentVersion?: number | null
+  /** 赛段当前最新定义版本；与 segmentVersion 不同说明成绩属于历史版本。 */
+  currentSegmentVersion?: number | null
+  segmentLengthMeters?: number | null
+  /** 服务端保存轨迹核验后的净耗时（秒）。 */
+  elapsedSeconds: number
+}
+
+/** 单条记录的正式赛段成绩视图；eligible/status 均由服务端判定，前端不自行推断。 */
+export interface RecordSegmentResultsDTO {
+  recordId: number
+  recordVersion: number
+  eligible: boolean
+  ineligibleReason?: string | null
+  ineligibleMessage?: string | null
+  status: RecordSegmentResultStatus
+  pending: boolean
+  segments: RecordSegmentResultItemDTO[]
+}
+
+/** 记录当前版本的正式赛段成绩（按网关注入身份校验归属；非本人 403，记录不存在/已删除 404）。 */
+export async function getRecordSegmentResults(
+  recordId: number | string,
+): Promise<Result<RecordSegmentResultsDTO>> {
+  return api.get(`/leaderboard/api/leaderboard/records/${recordId}/segments`)
 }
 
 export const SAMPLE_TRACK_POINTS: TrackPointDTO[] = [
