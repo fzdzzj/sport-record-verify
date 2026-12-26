@@ -909,7 +909,9 @@ export interface AppealDTO {
 export interface AppealCaseDTO {
   appeal: AppealDTO
   verification: VerificationResultDTO
-  record: RecordDetailDTO
+  /** 显式记录查询状态：AVAILABLE 才能使用 record；UNAVAILABLE 时 record 为空。 */
+  recordQueryStatus: 'AVAILABLE' | 'UNAVAILABLE'
+  record: RecordDetailDTO | null
 }
 
 /** 待审核申诉列表（B15 申诉待审闭环，GET /admin/api/appeals/pending）：按 id DESC 返回全部 PENDING 申诉。 */

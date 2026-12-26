@@ -9,12 +9,15 @@ import com.sportverify.api.record.SportType;
 import com.sportverify.api.record.dto.SportRecordDTO;
 import com.sportverify.api.record.dto.StatusCallbackDTO;
 import com.sportverify.api.verify.AppealStatus;
+import com.sportverify.api.verify.RecordQueryStatus;
 import com.sportverify.api.verify.Verdict;
 import com.sportverify.api.verify.dto.AppealCaseDTO;
 import com.sportverify.api.verify.dto.AppealDTO;
 import com.sportverify.api.verify.dto.AppealReviewDTO;
 import com.sportverify.api.verify.dto.VerificationResultDTO;
+import com.sportverify.common.exception.BizException;
 import com.sportverify.common.result.Result;
+import com.sportverify.common.result.ResultCode;
 import com.sportverify.verify.algorithm.VerifyEngine;
 import com.sportverify.verify.entity.Appeal;
 import com.sportverify.verify.entity.VerificationResult;
@@ -33,10 +36,14 @@ import java.time.LocalDateTime;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class VerifyServiceDecisionViewTest {
@@ -147,6 +154,69 @@ class VerifyServiceDecisionViewTest {
         assertTrue(dto.getVerification().getRuleHits().contains("raw-detail"));
         assertEquals(1, dto.getVerification().getDecisionReasons().size());
         assertEquals(5L, dto.getRecord().getId());
+        assertEquals(RecordQueryStatus.AVAILABLE, dto.getRecordQueryStatus());
+    }
+
+    @Test
+    void appealCaseMarksRecordUnavailableAndKeepsPendingAppealEvidence() {
+        Appeal appeal = appeal(AppealStatus.PENDING.getCode());
+        appeal.setReason("请复核");
+        when(appealMapper.selectById(9L)).thenReturn(appeal);
+        VerificationResult row = new VerificationResult();
+        row.setRecordId(5L);
+        row.setVerdict(Verdict.REJECTED.getCode());
+        row.setRuleHits("{\"verdict\":\"REJECTED\",\"hits\":[{\"rule\":\"R3_STAY\","
+                + "\"level\":\"HARD\",\"detail\":\"raw-detail\"}]}");
+        when(verificationResultMapper.selectById(5L)).thenReturn(row);
+        when(recordApi.getRecord(5L)).thenThrow(new RuntimeException("record-service unavailable"));
+
+        AppealCaseDTO dto = service.getAppealCase(9L);
+
+        assertEquals(RecordQueryStatus.UNAVAILABLE, dto.getRecordQueryStatus());
+        assertNull(dto.getRecord());
+        assertEquals("请复核", dto.getAppeal().getReason());
+        assertEquals(AppealStatus.PENDING.getCode(), dto.getAppeal().getStatus());
+        assertEquals(Verdict.REJECTED.getCode(), dto.getVerification().getVerdict());
+        assertTrue(dto.getVerification().getRuleHits().contains("raw-detail"));
+        assertEquals(1, dto.getVerification().getDecisionReasons().size());
+    }
+
+    @Test
+    void appealCaseMarksRecordUnavailableWhenFinalAppealRecordCannotBeRead() {
+        Appeal appeal = appeal(AppealStatus.RE_PASSED.getCode());
+        appeal.setRecheckResult("复核通过");
+        when(appealMapper.selectById(9L)).thenReturn(appeal);
+        VerificationResult row = new VerificationResult();
+        row.setRecordId(5L);
+        row.setVerdict(Verdict.PASSED.getCode());
+        row.setRuleHits("{\"verdict\":\"REJECTED\",\"hits\":[]}");
+        when(verificationResultMapper.selectById(5L)).thenReturn(row);
+        when(recordApi.getRecord(5L)).thenReturn(Result.failure(ResultCode.RECORD_NOT_FOUND));
+
+        AppealCaseDTO dto = service.getAppealCase(9L);
+
+        assertEquals(RecordQueryStatus.UNAVAILABLE, dto.getRecordQueryStatus());
+        assertNull(dto.getRecord());
+        assertEquals(AppealStatus.RE_PASSED.getCode(), dto.getAppeal().getStatus());
+        assertEquals("复核通过", dto.getAppeal().getRecheckResult());
+        assertEquals(1, dto.getVerification().getDecisionReasons().size());
+    }
+
+    @Test
+    void reviewAppealStillRejectsWhenRecordServiceUnavailable() {
+        Appeal appeal = appeal(AppealStatus.PENDING.getCode());
+        when(appealMapper.selectById(9L)).thenReturn(appeal);
+        when(recordApi.getRecord(5L)).thenReturn(null);
+        AppealReviewDTO review = new AppealReviewDTO();
+        review.setPass(true);
+        review.setOperator("reviewer-form-value");
+        review.setRecheckResult("复核通过");
+
+        BizException error = assertThrows(BizException.class, () -> service.reviewAppeal(9L, review));
+
+        assertEquals(ResultCode.RECORD_NOT_FOUND.getCode(), error.getCode());
+        verify(appealMapper, never()).updateStatus(eq(9L), eq(0), eq(1), any(), any());
+        verifyNoInteractions(outboxMapper);
     }
 
     @Test
