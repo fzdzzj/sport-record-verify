@@ -24,7 +24,8 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 /**
- * MapMatchService 路网身份读取单测：新元数据行、旧表注释回退、旧 fixture 兼容与 62 位异常源哈希。
+ * MapMatchService 路网身份读取单测：新元数据行、旧版导入覆盖新库后的过期元数据、旧表注释回退、
+ * 旧 fixture 兼容与 62 位异常源哈希。
  * 匹配指标本身不因新增元数据读取而变化（候选边/几何计算路径原样）。
  */
 class MapMatchServiceRoadDatasetTest {
@@ -35,6 +36,8 @@ class MapMatchServiceRoadDatasetTest {
             "6fb0f544fe1abae17079210f476905077465f1bb7c016e280c785572ebbb002f";
     private static final String ROAD =
             "LINESTRING(121.4737000 31.2200000,121.4737000 31.2400000)";
+    private static final String OLD_ACTUAL_ID =
+            "sports-roadnet:v1:14fda6a93d69f3fc125cf06880e1d329beb2c0d8d9f62054313d94d33a01a431";
 
     private JdbcTemplate jdbcTemplate;
     private MapMatchService service;
@@ -71,14 +74,22 @@ class MapMatchServiceRoadDatasetTest {
                 .thenReturn(null);
     }
 
+    private void stubActualId(String actualId) {
+        when(jdbcTemplate.queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class)))
+                .thenReturn(actualId);
+    }
+
     @Test
-    void 新元数据行_直接返回独立实际ID与源SHA_旧字段镜像实际ID() {
+    void 新元数据行与实际边集一致_返回独立实际ID与源SHA_旧字段镜像实际ID() {
         when(jdbcTemplate.queryForObject(contains("to_regclass('road_dataset_metadata')"), eq(String.class)))
                 .thenReturn("road_dataset_metadata");
         Map<String, Object> row = new HashMap<>();
         row.put("road_dataset_id", ACTUAL_ID);
         row.put("source_osm_sha256", SOURCE_SHA);
         when(jdbcTemplate.queryForList(contains("FROM road_dataset_metadata"))).thenReturn(List.of(row));
+        when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
+                .thenReturn("sports-dataset:" + ACTUAL_ID);
+        stubActualId(ACTUAL_ID);
         stubCandidates();
 
         MapMatchResultDTO result = service.match(request(10));
@@ -89,7 +100,7 @@ class MapMatchServiceRoadDatasetTest {
         assertThat(result.getMatchedRatio()).isEqualTo(1.0);
         assertThat(result.getOffRoadRatio()).isZero();
         assertThat(result.getSampledPoints()).isEqualTo(10);
-        verify(jdbcTemplate, never()).queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class));
+        verify(jdbcTemplate).queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class));
     }
 
     @Test
@@ -97,8 +108,7 @@ class MapMatchServiceRoadDatasetTest {
         stubNoMetadataTable();
         when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
                 .thenReturn("sports-dataset:sha256:" + SOURCE_SHA);
-        when(jdbcTemplate.queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class)))
-                .thenReturn(ACTUAL_ID);
+        stubActualId(ACTUAL_ID);
         stubCandidates();
 
         MapMatchResultDTO result = service.match(request(10));
@@ -116,8 +126,7 @@ class MapMatchServiceRoadDatasetTest {
         stubNoMetadataTable();
         when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
                 .thenReturn("sports-dataset:workflow-fixture-v1");
-        when(jdbcTemplate.queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class)))
-                .thenReturn(ACTUAL_ID);
+        stubActualId(ACTUAL_ID);
         stubCandidates();
 
         MapMatchResultDTO result = service.match(request(10));
@@ -128,7 +137,9 @@ class MapMatchServiceRoadDatasetTest {
     }
 
     @Test
-    void 新元数据优先于旧注释_旧注释里源哈希不再影响结果() {
+    void 新版导入后旧版导入保留metadata原样_过期元数据ID不冒充实际ID_源哈希取旧注释() {
+        // 同一库先跑新版导入（metadata 留在候选 7,676 边 ID/源 SHA），
+        // 再跑旧版导入（旧边集 7,621 边，road_edge 注释回写旧 sha256 格式；metadata 原样未动）。
         when(jdbcTemplate.queryForObject(contains("to_regclass('road_dataset_metadata')"), eq(String.class)))
                 .thenReturn("road_dataset_metadata");
         Map<String, Object> row = new HashMap<>();
@@ -137,14 +148,36 @@ class MapMatchServiceRoadDatasetTest {
         when(jdbcTemplate.queryForList(contains("FROM road_dataset_metadata"))).thenReturn(List.of(row));
         when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
                 .thenReturn("sports-dataset:sha256:" + SOURCE_SHA);
+        stubActualId(OLD_ACTUAL_ID);
+        stubCandidates();
+
+        MapMatchResultDTO result = service.match(request(10));
+
+        assertThat(result.getRoadDatasetId()).isEqualTo(OLD_ACTUAL_ID);
+        assertThat(result.getRoadDatasetId()).isNotEqualTo(ACTUAL_ID);
+        assertThat(result.getSourceOsmSha256()).isEqualTo(SOURCE_SHA);
+        assertThat(result.getRoadDatasetVersion()).isEqualTo("sha256:" + SOURCE_SHA);
+        verify(jdbcTemplate).queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class));
+    }
+
+    @Test
+    void 旧版导入边集恰好一致_旧注释仍决定旧镜像_实际ID按live边集返回() {
+        when(jdbcTemplate.queryForObject(contains("to_regclass('road_dataset_metadata')"), eq(String.class)))
+                .thenReturn("road_dataset_metadata");
+        Map<String, Object> row = new HashMap<>();
+        row.put("road_dataset_id", ACTUAL_ID);
+        row.put("source_osm_sha256", SOURCE_SHA);
+        when(jdbcTemplate.queryForList(contains("FROM road_dataset_metadata"))).thenReturn(List.of(row));
+        when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
+                .thenReturn("sports-dataset:sha256:" + SOURCE_SHA);
+        stubActualId(ACTUAL_ID);
         stubCandidates();
 
         MapMatchResultDTO result = service.match(request(10));
 
         assertThat(result.getRoadDatasetId()).isEqualTo(ACTUAL_ID);
         assertThat(result.getSourceOsmSha256()).isEqualTo(SOURCE_SHA);
-        assertThat(result.getRoadDatasetVersion()).isEqualTo(ACTUAL_ID);
-        verify(jdbcTemplate, never()).queryForObject(contains("obj_description('road_edge'"), eq(String.class));
+        assertThat(result.getRoadDatasetVersion()).isEqualTo("sha256:" + SOURCE_SHA);
     }
 
     @Test
@@ -157,8 +190,7 @@ class MapMatchServiceRoadDatasetTest {
         when(jdbcTemplate.queryForList(contains("FROM road_dataset_metadata"))).thenReturn(List.of(row));
         when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
                 .thenReturn(null);
-        when(jdbcTemplate.queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class)))
-                .thenReturn(ACTUAL_ID);
+        stubActualId(ACTUAL_ID);
         stubCandidates();
 
         MapMatchResultDTO result = service.match(request(10));
@@ -169,19 +201,40 @@ class MapMatchServiceRoadDatasetTest {
     }
 
     @Test
-    void 新格式注释_无元数据行时直接给实际ID且不重算边集() {
+    void 新格式注释_无元数据行时仍以live边集摘要为准_不凭注释直接宣称实际ID() {
         when(jdbcTemplate.queryForObject(contains("to_regclass('road_dataset_metadata')"), eq(String.class)))
                 .thenReturn("road_dataset_metadata");
         when(jdbcTemplate.queryForList(contains("FROM road_dataset_metadata"))).thenReturn(List.of());
         when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
                 .thenReturn("sports-dataset:" + ACTUAL_ID);
+        stubActualId(OLD_ACTUAL_ID);
         stubCandidates();
 
         MapMatchResultDTO result = service.match(request(10));
 
-        assertThat(result.getRoadDatasetId()).isEqualTo(ACTUAL_ID);
+        assertThat(result.getRoadDatasetId()).isEqualTo(OLD_ACTUAL_ID);
         assertThat(result.getSourceOsmSha256()).isNull();
-        assertThat(result.getRoadDatasetVersion()).isEqualTo(ACTUAL_ID);
-        verify(jdbcTemplate, never()).queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class));
+        assertThat(result.getRoadDatasetVersion()).isEqualTo(OLD_ACTUAL_ID);
+        verify(jdbcTemplate).queryForObject(contains("string_agg(osm_way_id::text"), eq(String.class));
+    }
+
+    @Test
+    void 元数据与实际摘要不一致且注释为新格式_返回实际ID且不借过期metadata猜source() {
+        when(jdbcTemplate.queryForObject(contains("to_regclass('road_dataset_metadata')"), eq(String.class)))
+                .thenReturn("road_dataset_metadata");
+        Map<String, Object> row = new HashMap<>();
+        row.put("road_dataset_id", ACTUAL_ID);
+        row.put("source_osm_sha256", SOURCE_SHA);
+        when(jdbcTemplate.queryForList(contains("FROM road_dataset_metadata"))).thenReturn(List.of(row));
+        when(jdbcTemplate.queryForObject(contains("obj_description('road_edge'"), eq(String.class)))
+                .thenReturn("sports-dataset:" + ACTUAL_ID);
+        stubActualId(OLD_ACTUAL_ID);
+        stubCandidates();
+
+        MapMatchResultDTO result = service.match(request(10));
+
+        assertThat(result.getRoadDatasetId()).isEqualTo(OLD_ACTUAL_ID);
+        assertThat(result.getSourceOsmSha256()).isNull();
+        assertThat(result.getRoadDatasetVersion()).isEqualTo(OLD_ACTUAL_ID);
     }
 }

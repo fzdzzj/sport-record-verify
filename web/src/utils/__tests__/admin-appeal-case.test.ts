@@ -20,7 +20,7 @@ describe('admin-appeal-case 三态判定', () => {
     expect(canReviewAppealCase(state)).toBe(false)
   })
 
-  it('待审 + 记录可查：允许终判', () => {
+  it('待审 + 记录可查 + 记录 APPEALING(4)：允许终判', () => {
     const state = resolveAdminAppealCaseState({
       appealStatus: 0,
       recordQueryStatus: RECORD_QUERY_AVAILABLE,
@@ -28,6 +28,26 @@ describe('admin-appeal-case 三态判定', () => {
     })
     expect(state).toBe('pending-record-available')
     expect(canReviewAppealCase(state)).toBe(true)
+  })
+
+  it('待审 + 记录可查但状态已变化（非 APPEALING）：禁止终判', () => {
+    for (const recordStatus of [0, 1, 2, 3, 5, 6, 7, null, undefined]) {
+      const state = resolveAdminAppealCaseState({
+        appealStatus: 0,
+        recordQueryStatus: RECORD_QUERY_AVAILABLE,
+        recordStatus,
+      })
+      expect(state).toBe('pending-record-status-changed')
+      expect(canReviewAppealCase(state)).toBe(false)
+    }
+    // 最关键的真实竞态形态：申诉单仍待审，但记录已被推进到终判通过/维持拒绝。
+    for (const recordStatus of [RECORD_STATUS_RE_PASSED, RECORD_STATUS_RE_CONFIRMED]) {
+      expect(resolveAdminAppealCaseState({
+        appealStatus: 0,
+        recordQueryStatus: RECORD_QUERY_AVAILABLE,
+        recordStatus,
+      })).toBe('pending-record-status-changed')
+    }
   })
 
   it('待审缺少显式查询状态（非 AVAILABLE）按不可查禁止', () => {

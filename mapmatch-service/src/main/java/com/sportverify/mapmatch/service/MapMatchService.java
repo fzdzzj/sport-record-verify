@@ -59,11 +59,12 @@ public class MapMatchService {
             "SELECT obj_description('road_edge'::regclass, 'pg_class')";
 
     /**
-     * 旧库回退：没有新元数据表/行时，从当前 road_edge 实际边集按规范重算实际 ID。
+     * 实际路网 ID 始终从当前 live road_edge 边集按规范重算。
      * 与 scripts/mapmatch/import-road-network.sh 的摘要 SQL 同口径：全序键
      * (osm_way_id ASC, highway_type COLLATE "C" ASC, road_level ASC,
      * ST_AsText(geom) COLLATE "C" ASC)，每行 TSV（四个字段以 TAB 分隔），LF 连接且非空边集
-     * 保留末尾 LF，UTF-8 SHA-256。
+     * 保留末尾 LF，UTF-8 SHA-256。旧版导入脚本只切换 road_edge 与旧格式表注释，不会更新
+     * road_dataset_metadata，因此元数据行只能在 ID 与本次实际摘要相等时作为可信来源。
      */
     private static final String CANONICAL_ROAD_DATASET_ID_SQL =
             "SELECT 'sports-roadnet:v1:' || encode(sha256(convert_to("
@@ -164,34 +165,51 @@ public class MapMatchService {
     }
 
     /**
-     * 读取当前路网身份：优先新元数据表（road_dataset_id 与 source_osm_sha256 独立）；
-     * 旧库只有表注释时回退解析注释，并从当前 road_edge 实际边集计算实际 ID，
-     * 绝不把旧注释里的源哈希当作实际 ID。旧 fixture 的 opaque 版本标签原样保留在旧字段。
+     * 读取当前路网身份：以同一 REPEATABLE_READ 快照内的 live road_edge 实际摘要为权威。
+     *
+     * <p>新版导入会在同一事务原子切换 road_edge 与 road_dataset_metadata，并写
+     * {@code sports-dataset:<实际ID>} 注释；旧版导入只原子切换 road_edge 并写旧格式
+     * {@code sports-dataset:sha256:<源SHA>} 注释，road_dataset_metadata 保留上一次新版导入的
+     * 旧行。故仅当元数据行形态合法、ID 等于本次实际边集摘要且表注释不是旧格式时才采用
+     * 元数据；否则以实际摘要作为 roadDatasetId，并从当前表注释兼容读取 source 与旧字段镜像。
+     * 绝不把旧注释里的源哈希或过期的 metadata ID 当作实际 ID。</p>
      */
     private RoadDataset resolveRoadDataset() {
+        String actualId = jdbcTemplate.queryForObject(CANONICAL_ROAD_DATASET_ID_SQL, String.class);
         String metadataTable = jdbcTemplate.queryForObject(ROAD_DATASET_METADATA_REGCLASS_SQL, String.class);
+        RoadDatasetIdentity.Metadata metadata = null;
         if (metadataTable != null) {
             List<Map<String, Object>> rows = jdbcTemplate.queryForList(ROAD_DATASET_METADATA_SQL);
             if (rows != null && !rows.isEmpty()) {
                 Map<String, Object> row = rows.get(0);
-                RoadDatasetIdentity.Metadata metadata = RoadDatasetIdentity.parseMetadata(
+                metadata = RoadDatasetIdentity.parseMetadata(
                         asString(row.get("road_dataset_id")), asString(row.get("source_osm_sha256")));
-                if (metadata != null) {
-                    // 新导入的旧字段兼容镜像 = 实际 ID（表注释同样写 sports-dataset:<实际 ID>）。
-                    return new RoadDataset(metadata.roadDatasetId(), metadata.sourceOsmSha256(),
-                            metadata.roadDatasetId());
+                if (metadata == null) {
+                    log.warn("road_dataset_metadata 行非法（ID/源 SHA 形态不符），回退表注释与 road_edge 实际摘要");
                 }
-                log.warn("road_dataset_metadata 行非法（ID/源 SHA 形态不符），回退表注释与 road_edge 计算");
             }
         }
         String comment = jdbcTemplate.queryForObject(ROAD_EDGE_COMMENT_SQL, String.class);
         RoadDatasetIdentity.ParsedComment parsed = RoadDatasetIdentity.parseComment(comment);
-        if (parsed.explicitRoadDatasetId() != null) {
-            return new RoadDataset(parsed.explicitRoadDatasetId(), parsed.sourceOsmSha256(),
-                    parsed.legacyVersion());
+        // 旧版注释（sha256:<源SHA> 或 opaque fixture 标签）由旧版导入写在 road_edge 上，
+        // 是“旧版导入晚于新版导入”的直接信号；opaque 标签和旧 sha 均不属于新格式显式 ID。
+        boolean legacyComment = parsed.legacyPrefixed() && parsed.explicitRoadDatasetId() == null;
+        if (metadata != null && metadata.roadDatasetId().equals(actualId) && !legacyComment) {
+            // 新导入的旧字段兼容镜像 = 实际 ID（表注释同样写 sports-dataset:<实际 ID>）。
+            return new RoadDataset(actualId, metadata.sourceOsmSha256(), actualId);
         }
-        String actualId = jdbcTemplate.queryForObject(CANONICAL_ROAD_DATASET_ID_SQL, String.class);
-        String legacyVersion = parsed.legacyPrefixed() ? parsed.legacyVersion() : actualId;
+        if (metadata != null && !metadata.roadDatasetId().equals(actualId)) {
+            log.warn("road_dataset_metadata.road_dataset_id 与当前 live road_edge 实际摘要不一致"
+                            + "（旧版导入未更新元数据），以实际摘要为准：metadata={}, actual={}",
+                    metadata.roadDatasetId(), actualId);
+        } else if (metadata != null && legacyComment) {
+            log.warn("检测到旧版导入表注释，road_dataset_metadata 不随旧版导入更新，以实际摘要为准："
+                            + "metadata={}, actual={}, legacyVersion={}",
+                    metadata.roadDatasetId(), actualId, parsed.legacyVersion());
+        }
+        // 旧版导入/旧库：实际 ID 来自 live 边集；source 仅取旧 sha 注释；旧字段保留旧注释镜像。
+        // 新格式注释没有源哈希，不凭过期 metadata 猜测当前 source。
+        String legacyVersion = legacyComment ? parsed.legacyVersion() : actualId;
         return new RoadDataset(actualId, parsed.sourceOsmSha256(), legacyVersion);
     }
 

@@ -149,6 +149,18 @@
                         description="记录服务暂不可用；初判证据与用户申诉理由仍可查看，请待记录服务恢复后刷新重试。"
                       />
                     </div>
+                    <div
+                      v-else-if="caseState === 'pending-record-status-changed'"
+                      class="mb-3"
+                      data-testid="case-record-status-changed"
+                    >
+                      <a-alert
+                        type="warning"
+                        show-icon
+                        message="记录状态已变化，当前不可执行终判操作"
+                        description="记录摘要可查，但记录已不在 APPEALING（申诉中）状态；请刷新核对最新状态后再处理。"
+                      />
+                    </div>
                     <p class="text-sm text-gray-600 mb-3">
                       改判通过会让记录进入计榜流程；维持拒绝会保留原判并撤回已有贡献。请填写将向记录所有者展示的终判理由。
                     </p>
@@ -417,7 +429,9 @@ onMounted(() => {
 async function onReview(pass: boolean) {
   if (!selectedCase.value) return
   if (!canReviewCase.value) {
-    reviewError.value = '记录摘要暂不可查，暂不能执行终判操作，请稍后重试'
+    reviewError.value = caseState.value === 'pending-record-status-changed'
+      ? '记录状态已变化，当前不在 APPEALING 状态，暂不能执行终判操作，请刷新重试'
+      : '记录摘要暂不可查，暂不能执行终判操作，请稍后重试'
     return
   }
   if (!reviewForm.value.operator.trim()) {
