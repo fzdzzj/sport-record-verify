@@ -7,6 +7,8 @@
 -- PostGIS 扩展：提供 geometry 类型 / GIST 索引 / ST_* 空间函数
 CREATE EXTENSION IF NOT EXISTS postgis;
 
+BEGIN;
+
 -- 道路边表：一行 = 一条 OSM way 折线（道路边）。匹配算法以「边」为吸附目标，
 -- 不建顶点表/连通图——最近边投影只需要折线几何与点到线段垂距，拓扑连通性是 HMM 进阶的事
 CREATE TABLE IF NOT EXISTS road_edge (
@@ -17,6 +19,8 @@ CREATE TABLE IF NOT EXISTS road_edge (
     road_level   SMALLINT     NOT NULL,          -- 道路等级 1-5（导入器按类型归档，供 per-road-type 阈值讲设计）
     geom         GEOMETRY(LINESTRING, 4326) NOT NULL  -- 道路折线（WGS84 经纬度，与轨迹点同坐标系免投影转换）
 );
+
+LOCK TABLE road_edge IN SHARE ROW EXCLUSIVE MODE;
 
 -- GIST 空间索引：候选边查询 ST_DWithin(geom, 点, 半径) 的性能前提——
 -- 无索引则每次匹配对全表两两求距，索引后按 R-Tree 包围盒剪枝，单点查询毫秒级
@@ -37,7 +41,7 @@ CREATE TABLE IF NOT EXISTS road_dataset_guard (
 
 INSERT INTO road_dataset_guard (singleton, revision)
 VALUES (TRUE, 1)
-ON CONFLICT (singleton) DO NOTHING;
+ON CONFLICT (singleton) DO UPDATE SET revision = road_dataset_guard.revision + 1;
 
 CREATE OR REPLACE FUNCTION bump_road_dataset_revision() RETURNS TRIGGER AS $$
 BEGIN
@@ -46,8 +50,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-DROP TRIGGER IF EXISTS road_edge_revision_trg ON road_edge;
-CREATE TRIGGER road_edge_revision_trg
+CREATE OR REPLACE TRIGGER road_edge_revision_trg
     AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON road_edge
     FOR EACH STATEMENT EXECUTE FUNCTION bump_road_dataset_revision();
 
@@ -72,6 +75,8 @@ CREATE TABLE IF NOT EXISTS road_dataset_metadata (
     imported_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+LOCK TABLE road_dataset_metadata IN SHARE ROW EXCLUSIVE MODE;
+
 COMMENT ON TABLE road_dataset_metadata IS
     '当前 road_edge 边集的身份：road_dataset_id 是实际边集内容摘要，source_osm_sha256 是原始 OSM 文件哈希（仅溯源），随影子表原子切换';
 COMMENT ON COLUMN road_dataset_metadata.road_dataset_id IS
@@ -81,10 +86,11 @@ COMMENT ON COLUMN road_dataset_metadata.source_osm_sha256 IS
 COMMENT ON COLUMN road_dataset_metadata.track_count IS
     'highway_type=track 的边数（旧 7,621 边为 0；候选 7,676 边为 55）';
 
-DROP TRIGGER IF EXISTS road_dataset_metadata_revision_trg ON road_dataset_metadata;
-CREATE TRIGGER road_dataset_metadata_revision_trg
+CREATE OR REPLACE TRIGGER road_dataset_metadata_revision_trg
     AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON road_dataset_metadata
     FOR EACH STATEMENT EXECUTE FUNCTION bump_road_dataset_revision();
+
+COMMIT;
 
 -- ============================================================
 -- 赛段表（TASK-272 路段挑战与赛段刷榜）：一行 = 一个挑战赛段（KOM 空间主体）

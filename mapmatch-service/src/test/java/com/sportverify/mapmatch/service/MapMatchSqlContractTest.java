@@ -118,8 +118,32 @@ class MapMatchSqlContractTest {
                 "source_osm_sha256  VARCHAR(64) NOT NULL",
                 "edge_count", "track_count", "total_meters", "importer", "imported_at",
                 "CREATE TABLE IF NOT EXISTS road_dataset_guard",
-                "CREATE TRIGGER road_edge_revision_trg")) {
+                "LOCK TABLE road_edge IN SHARE ROW EXCLUSIVE MODE;",
+                "LOCK TABLE road_dataset_metadata IN SHARE ROW EXCLUSIVE MODE;",
+                "ON CONFLICT (singleton) DO UPDATE SET revision = road_dataset_guard.revision + 1;",
+                "CREATE OR REPLACE TRIGGER road_edge_revision_trg",
+                "CREATE OR REPLACE TRIGGER road_dataset_metadata_revision_trg")) {
             assertTrue(schemaDdl.contains(fragment), "road_schema.sql 必须包含路网元数据片段: " + fragment);
+        }
+        assertFalse(schemaDdl.contains("DROP TRIGGER IF EXISTS road_edge_revision_trg"),
+                "road_schema.sql 不得使用 DROP TRIGGER road_edge_revision_trg 制造提交间隙");
+        assertFalse(schemaDdl.contains("DROP TRIGGER IF EXISTS road_dataset_metadata_revision_trg"),
+                "road_schema.sql 不得使用 DROP TRIGGER road_dataset_metadata_revision_trg 制造提交间隙");
+        int txBegin = schemaDdl.indexOf("BEGIN;");
+        int txCommit = schemaDdl.indexOf("COMMIT;", txBegin);
+        assertTrue(txBegin >= 0 && txCommit > txBegin, "road_schema.sql 必须存在 BEGIN; ... COMMIT; 原子事务块");
+        String atomicBlock = schemaDdl.substring(txBegin, txCommit + "COMMIT;".length());
+        for (String fragment : List.of(
+                "CREATE TABLE IF NOT EXISTS road_edge",
+                "LOCK TABLE road_edge IN SHARE ROW EXCLUSIVE MODE;",
+                "CREATE TABLE IF NOT EXISTS road_dataset_guard",
+                "CREATE OR REPLACE FUNCTION bump_road_dataset_revision()",
+                "CREATE OR REPLACE TRIGGER road_edge_revision_trg",
+                "CREATE TABLE IF NOT EXISTS road_dataset_metadata",
+                "LOCK TABLE road_dataset_metadata IN SHARE ROW EXCLUSIVE MODE;",
+                "CREATE OR REPLACE TRIGGER road_dataset_metadata_revision_trg")) {
+            assertTrue(atomicBlock.contains(fragment),
+                    "road_schema.sql 原子事务块内必须包含: " + fragment);
         }
         String serviceSource = readRepoFile("mapmatch-service/src/main/java"
                 + "/com/sportverify/mapmatch/service/MapMatchService.java");
@@ -127,6 +151,8 @@ class MapMatchSqlContractTest {
                 "MapMatchService 必须在首次快照前锁住 road_edge");
         assertFalse(serviceSource.contains("pg_current_snapshot"),
                 "MapMatchService 缓存守卫不得依赖集群全局 pg_current_snapshot()");
+        assertFalse(serviceSource.contains("pg_stat"),
+                "MapMatchService 缓存正确性逻辑不得依赖延迟异步的 pg_stat");
         String script = readRepoFile("scripts/mapmatch/import-road-network.sh");
         for (String fragment : List.of(
                 "ORDER BY osm_way_id ASC, highway_type COLLATE \\\"C\\\" ASC",
@@ -138,9 +164,16 @@ class MapMatchSqlContractTest {
                 "ALTER TABLE road_dataset_metadata RENAME TO road_dataset_metadata_old;",
                 "ALTER TABLE road_dataset_metadata_staging RENAME TO road_dataset_metadata;",
                 "ALTER TABLE road_dataset_metadata_old RENAME TO road_dataset_metadata_staging;",
+                "CREATE OR REPLACE TRIGGER road_edge_revision_trg",
+                "CREATE OR REPLACE TRIGGER road_dataset_metadata_revision_trg",
+                "ON CONFLICT (singleton) DO UPDATE SET revision = road_dataset_guard.revision + 1;",
                 "IMPORT_PROFILE", "legacy-7621")) {
             assertTrue(script.contains(fragment), "import-road-network.sh 必须包含路网身份片段: " + fragment);
         }
+        assertFalse(script.contains("DROP TRIGGER IF EXISTS road_edge_revision_trg ON road_edge;"),
+                "import-road-network.sh 切换事务不得对 live road_edge 执行 DROP TRIGGER");
+        assertFalse(script.contains("DROP TRIGGER IF EXISTS road_dataset_metadata_revision_trg ON road_dataset_metadata;"),
+                "import-road-network.sh 切换事务不得对 live road_dataset_metadata 执行 DROP TRIGGER");
         for (String field : List.of("CANONICAL_ROAD_DATASET_ID_SQL", "ROAD_DATASET_METADATA_SQL")) {
             Field f = MapMatchService.class.getDeclaredField(field);
             f.setAccessible(true);

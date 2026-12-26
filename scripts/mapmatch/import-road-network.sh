@@ -141,16 +141,16 @@ ALTER TABLE road_dataset_metadata_staging RENAME TO road_dataset_metadata;
 ALTER TABLE road_dataset_metadata_old RENAME TO road_dataset_metadata_staging;
 COMMENT ON TABLE road_edge IS :'table_comment';
 DROP TRIGGER IF EXISTS road_edge_revision_trg ON road_edge_staging;
-DROP TRIGGER IF EXISTS road_edge_revision_trg ON road_edge;
-CREATE TRIGGER road_edge_revision_trg
+CREATE OR REPLACE TRIGGER road_edge_revision_trg
     AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON road_edge
     FOR EACH STATEMENT EXECUTE FUNCTION bump_road_dataset_revision();
 DROP TRIGGER IF EXISTS road_dataset_metadata_revision_trg ON road_dataset_metadata_staging;
-DROP TRIGGER IF EXISTS road_dataset_metadata_revision_trg ON road_dataset_metadata;
-CREATE TRIGGER road_dataset_metadata_revision_trg
+CREATE OR REPLACE TRIGGER road_dataset_metadata_revision_trg
     AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON road_dataset_metadata
     FOR EACH STATEMENT EXECUTE FUNCTION bump_road_dataset_revision();
-UPDATE road_dataset_guard SET revision = revision + 1 WHERE singleton;
+INSERT INTO road_dataset_guard (singleton, revision)
+VALUES (TRUE, 1)
+ON CONFLICT (singleton) DO UPDATE SET revision = road_dataset_guard.revision + 1;
 COMMIT;
 SQL
 

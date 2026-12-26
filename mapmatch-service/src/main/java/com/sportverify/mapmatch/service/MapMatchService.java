@@ -57,10 +57,17 @@ public class MapMatchService {
     private static final String LOCK_ROAD_EDGE_SQL =
             "LOCK TABLE road_edge IN ACCESS SHARE MODE";
 
+    private static final int TRIGGER_FORBIDDEN_MASK = 65;
+
+    private static final int TRIGGER_ALL_EVENTS_MASK = 60;
+
+    private static final String REVISION_TRIGGER_FUNCTION_NAME = "bump_road_dataset_revision";
+
     /**
      * O(1) 路网状态指纹（零全表扫描）：仅追踪 {@code road_edge} 的表 OID、relfilenode、
-     * {@code pg_class.xmin}、表注释及其 {@code xmin}、触发器/守卫存在性与路网单表变更统计，
-     * 不受同库无关表（如 segment）或同实例其他数据库写入的影响。
+     * {@code pg_class.xmin}、表注释及其 {@code xmin}、语句级触发器/函数 OID 与 {@code xmin}、
+     * 守卫行版本与元数据表/行状态；不受同库无关表（如 segment）或同实例其他数据库写入的影响，
+     * 且不依赖延迟异步统计视图。
      */
     private static final String ROAD_EDGE_STATE_SQL =
             "SELECT c.oid::bigint AS rel_oid, "
@@ -68,23 +75,31 @@ public class MapMatchService {
                     + "c.xmin::text AS rel_xmin, "
                     + "COALESCE(d.xmin::text, '') AS comment_xmin, "
                     + "COALESCE(d.description, '') AS table_comment, "
-                    + "pg_stat_get_tuples_inserted(c.oid) AS tup_ins, "
-                    + "pg_stat_get_tuples_updated(c.oid) AS tup_upd, "
-                    + "pg_stat_get_tuples_deleted(c.oid) AS tup_del, "
-                    + "COALESCE(pg_stat_get_db_stat_reset_time(db.oid)::text, '') AS stat_reset_time, "
-                    + "EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = c.oid "
-                    + "AND NOT t.tgisinternal AND t.tgname = 'road_edge_revision_trg') AS has_revision_trigger, "
+                    + "COALESCE(t.oid::bigint, 0) AS trg_oid, "
+                    + "COALESCE(t.xmin::text, '') AS trg_xmin, "
+                    + "COALESCE(t.tgenabled::text, '') AS trg_enabled, "
+                    + "COALESCE(t.tgtype, 0) AS trg_type, "
+                    + "(t.oid IS NOT NULL AND t.tgqual IS NULL) AS trg_unconditional, "
+                    + "COALESCE(p.oid::bigint, 0) AS fn_oid, "
+                    + "COALESCE(p.xmin::text, '') AS fn_xmin, "
+                    + "COALESCE(p.proname, '') AS fn_name, "
+                    + "COALESCE(p.pronamespace = c.relnamespace, FALSE) AS fn_same_namespace, "
                     + "to_regclass('road_dataset_metadata')::text AS metadata_rel, "
                     + "to_regclass('road_dataset_guard')::text AS guard_rel "
                     + "FROM pg_class c "
-                    + "CROSS JOIN (SELECT oid FROM pg_database WHERE datname = current_database()) db "
                     + "LEFT JOIN pg_description d ON d.objoid = c.oid "
                     + "AND d.classoid = 'pg_class'::regclass AND d.objsubid = 0 "
+                    + "LEFT JOIN pg_trigger t ON t.tgrelid = c.oid "
+                    + "AND NOT t.tgisinternal AND t.tgname = 'road_edge_revision_trg' "
+                    + "LEFT JOIN pg_proc p ON p.oid = t.tgfoid "
                     + "WHERE c.oid = 'road_edge'::regclass";
 
-    /** MVCC 同步路网修订号（仅当 guard 表与 road_edge 语句触发器同时在位时查询；MAX 防止空表抛异常）。 */
+    /** MVCC 同步路网修订号与守卫行 xmin（仅当守卫表与有效触发器均在位时查询）。 */
     private static final String ROAD_DATASET_GUARD_SQL =
-            "SELECT MAX(revision) FROM road_dataset_guard WHERE singleton";
+            "SELECT COUNT(*) AS guard_count, "
+                    + "MAX(revision) AS guard_revision, "
+                    + "COALESCE(MAX(xmin::text), '') AS guard_xmin "
+                    + "FROM road_dataset_guard WHERE singleton";
 
     /** O(1) 元数据表状态指纹（表 OID/xmin 与单行 xmin/字段），仅在元数据表存在时查询。 */
     private static final String ROAD_DATASET_METADATA_STATE_SQL =
@@ -239,18 +254,20 @@ public class MapMatchService {
     }
 
     /**
-     * 路网O(1)缓存守卫状态键：封装 road_edge 与元数据/注释/守卫版本指纹。
+     * 路网O(1)缓存守卫状态键：仅在触发器与同步守卫行均可信时构建，
+     * 封装 road_edge、触发器/函数版本、守卫行版本与元数据/注释指纹。
      *
      * @param relOid          road_edge 表 OID
      * @param relFilenode     road_edge 物理文件节点号
      * @param relXmin         pg_class.xmin（捕获 RENAME 换表，含往返回原 OID）
      * @param commentXmin     pg_description.xmin
      * @param tableComment    road_edge 表注释文本
-     * @param guardRevision   同步 MVCC 守卫修订号（无触发器时为 null）
-     * @param tupIns          无触发器回退时的累计插入计数
-     * @param tupUpd          无触发器回退时的累计更新计数
-     * @param tupDel          无触发器回退时的累计删除计数
-     * @param statResetTime   无触发器回退时的统计重置时间戳
+     * @param trgOid          road_edge_revision_trg 触发器 OID
+     * @param trgXmin         pg_trigger.xmin（捕获重建或重新启用触发器）
+     * @param fnOid           bump_road_dataset_revision 函数 OID
+     * @param fnXmin          pg_proc.xmin（捕获函数体被替换后再恢复）
+     * @param guardRevision   同步 MVCC 守卫修订号
+     * @param guardXmin       road_dataset_guard 单行 xmin（捕获删插恢复守卫行）
      * @param metaOid         road_dataset_metadata 表 OID（缺表时为 0）
      * @param metaXmin        road_dataset_metadata pg_class.xmin
      * @param metaRowXmin     road_dataset_metadata 单行 xmin
@@ -263,11 +280,12 @@ public class MapMatchService {
             String relXmin,
             String commentXmin,
             String tableComment,
-            Long guardRevision,
-            long tupIns,
-            long tupUpd,
-            long tupDel,
-            String statResetTime,
+            long trgOid,
+            String trgXmin,
+            long fnOid,
+            String fnXmin,
+            long guardRevision,
+            String guardXmin,
             long metaOid,
             String metaXmin,
             String metaRowXmin,
@@ -276,7 +294,8 @@ public class MapMatchService {
     }
 
     /**
-     * 启动后异步预热路网身份缓存，使首个匹配请求也无需承担全表摘要开销。
+     * 启动后异步预热路网身份缓存，使首个匹配请求也无需承担全表摘要开销；
+     * 若当前库无完整同步守卫（不可信），仅试算不污染缓存。
      */
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public void warmUpRoadDataset() {
@@ -289,14 +308,14 @@ public class MapMatchService {
     }
 
     /**
-     * 读取当前路网身份：以 O(1) 路网专属状态指纹作缓存守卫，仅当 road_edge 本身
-     * （边数据、注释、换表、元数据）发生变化时失效并单飞重算，不受同库无关表或同实例
-     * 其他数据库写入干扰。
+     * 读取当前路网身份：以 O(1) 路网专属状态指纹作缓存守卫，仅当同步触发器与守卫行均被
+     * 验证可信时复用或写入 {@code roadDatasetByState}；不可信库或无状态桩时直接在当前
+     * {@code REPEATABLE READ} 事务内重算，不复用也不污染缓存。
      */
     private RoadDataset resolveRoadDataset() {
         RoadDatasetStateKey stateKey = readRoadDatasetStateKey();
         if (stateKey == null) {
-            // 纯 Mockito 单测未打桩状态查询时退回直算路径，保持原有测试契约。
+            // 纯 Mockito 单测未打桩状态查询，或当前库不具备可信同步守卫时退回事务内直算路径。
             return resolveRoadDatasetFromDb();
         }
         CompletableFuture<RoadDataset> existing;
@@ -330,16 +349,21 @@ public class MapMatchService {
             return null;
         }
         Map<String, Object> edge = rows.get(0);
-        boolean hasTrigger = asBoolean(edge.get("has_revision_trigger"));
         String guardRel = asString(edge.get("guard_rel"));
-        Long guardRevision = null;
-        if (hasTrigger && guardRel != null && !guardRel.isBlank()) {
-            guardRevision = jdbcTemplate.queryForObject(ROAD_DATASET_GUARD_SQL, Long.class);
+        if (!isTrustedRevisionTrigger(edge) || guardRel == null || guardRel.isBlank()) {
+            return null;
         }
-        long tupIns = guardRevision == null ? asLong(edge.get("tup_ins")) : 0L;
-        long tupUpd = guardRevision == null ? asLong(edge.get("tup_upd")) : 0L;
-        long tupDel = guardRevision == null ? asLong(edge.get("tup_del")) : 0L;
-        String statResetTime = guardRevision == null ? nonNullString(edge.get("stat_reset_time")) : "";
+        List<Map<String, Object>> guardRows = jdbcTemplate.queryForList(ROAD_DATASET_GUARD_SQL);
+        if (guardRows == null || guardRows.size() != 1) {
+            return null;
+        }
+        Map<String, Object> guard = guardRows.get(0);
+        long guardCount = asLong(guard.get("guard_count"));
+        Long guardRevision = asNullableLong(guard.get("guard_revision"));
+        String guardXmin = nonNullString(guard.get("guard_xmin"));
+        if (guardCount != 1L || guardRevision == null || guardXmin.isBlank()) {
+            return null;
+        }
 
         long metaOid = 0L;
         String metaXmin = "";
@@ -364,11 +388,12 @@ public class MapMatchService {
                 nonNullString(edge.get("rel_xmin")),
                 nonNullString(edge.get("comment_xmin")),
                 nonNullString(edge.get("table_comment")),
+                asLong(edge.get("trg_oid")),
+                nonNullString(edge.get("trg_xmin")),
+                asLong(edge.get("fn_oid")),
+                nonNullString(edge.get("fn_xmin")),
                 guardRevision,
-                tupIns,
-                tupUpd,
-                tupDel,
-                statResetTime,
+                guardXmin,
                 metaOid,
                 metaXmin,
                 metaRowXmin,
@@ -376,8 +401,38 @@ public class MapMatchService {
                 metaSourceSha);
     }
 
+    private static boolean isTrustedRevisionTrigger(Map<String, Object> edge) {
+        long trgOid = asLong(edge.get("trg_oid"));
+        String trgXmin = nonNullString(edge.get("trg_xmin"));
+        String trgEnabled = nonNullString(edge.get("trg_enabled"));
+        int trgType = asInt(edge.get("trg_type"));
+        boolean trgUnconditional = asBoolean(edge.get("trg_unconditional"));
+        long fnOid = asLong(edge.get("fn_oid"));
+        String fnXmin = nonNullString(edge.get("fn_xmin"));
+        String fnName = nonNullString(edge.get("fn_name"));
+        boolean fnSameNamespace = asBoolean(edge.get("fn_same_namespace"));
+        return trgOid > 0L
+                && !trgXmin.isBlank()
+                && ("O".equals(trgEnabled) || "A".equals(trgEnabled))
+                && trgUnconditional
+                && (trgType & TRIGGER_FORBIDDEN_MASK) == 0
+                && (trgType & TRIGGER_ALL_EVENTS_MASK) == TRIGGER_ALL_EVENTS_MASK
+                && fnOid > 0L
+                && !fnXmin.isBlank()
+                && REVISION_TRIGGER_FUNCTION_NAME.equals(fnName)
+                && fnSameNamespace;
+    }
+
     private static long asLong(Object value) {
         return value instanceof Number num ? num.longValue() : 0L;
+    }
+
+    private static int asInt(Object value) {
+        return value instanceof Number num ? num.intValue() : 0;
+    }
+
+    private static Long asNullableLong(Object value) {
+        return value instanceof Number num ? num.longValue() : null;
     }
 
     private static boolean asBoolean(Object value) {
