@@ -53,11 +53,14 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.anyInt;
@@ -369,6 +372,152 @@ class SportRecordServiceTest {
 
         BizException e = assertThrows(BizException.class, () -> service.submit(dto(1, 1)));
         assertEquals(ResultCode.SYSTEM_ERROR.getCode(), e.getCode());
+    }
+
+    // ==================== 活动身份幂等（换 requestId 重复导入同一活动） ====================
+
+    /** 同用户同活动换 requestId：按活动指纹定位原记录，3004 语义返回，不 insert、不写轨迹/outbox。 */
+    @Test
+    void submit_sameActivityDifferentRequestId_returnsOriginalWithoutInsertOrOutbox() {
+        when(sportRecordMapper.selectByRequestId(100L, "req-2", false)).thenReturn(null);
+        SportRecord origin = new SportRecord();
+        origin.setId(7L);
+        origin.setRequestId("req-1");
+        origin.setStatus(RecordStatus.PASSED.getCode());
+        when(sportRecordMapper.selectByActivityFingerprint(eq(100L), anyString(), eq(false))).thenReturn(origin);
+
+        RecordSubmitDTO req = dto(2, 1);
+        req.setRequestId("req-2");
+        RecordSubmitResultDTO result = service.submit(req);
+
+        assertTrue(result.isDuplicated());
+        assertEquals(7L, result.getRecordId());
+        assertEquals("req-1", result.getRequestId());
+        assertEquals(RecordStatus.PASSED.getCode(), result.getStatus());
+        assertEquals("检测到相同活动记录，已定位原记录", result.getMessage());
+        verify(sportRecordMapper, never()).insert(any(SportRecord.class));
+        verifyNoInteractions(trackPointMapper, trackPointArchiveMapper, recordOutbox);
+    }
+
+    /** 并发撞活动唯一键：requestId 当前读查不到后，再按活动指纹锁定读回查并返回原记录。 */
+    @Test
+    void submit_activityUniqueKeyConflict_relooksUpOriginalByActivity() {
+        when(sportRecordMapper.selectByRequestId(100L, "req-2", false)).thenReturn(null);
+        when(sportRecordMapper.insert(any(SportRecord.class)))
+                .thenThrow(new DuplicateKeyException("uk_user_activity_fingerprint"));
+        when(sportRecordMapper.selectByRequestId(100L, "req-2", true)).thenReturn(null);
+        SportRecord origin = new SportRecord();
+        origin.setId(9L);
+        origin.setRequestId("req-origin");
+        origin.setStatus(RecordStatus.VERIFYING.getCode());
+        when(sportRecordMapper.selectByActivityFingerprint(eq(100L), anyString(), eq(true))).thenReturn(origin);
+
+        RecordSubmitDTO req = dto(1, 1);
+        req.setRequestId("req-2");
+        RecordSubmitResultDTO result = service.submit(req);
+
+        assertTrue(result.isDuplicated());
+        assertEquals(9L, result.getRecordId());
+        assertEquals("req-origin", result.getRequestId());
+        verify(trackPointMapper, never()).insertBatch(any());
+        verify(recordOutbox, never()).appendSubmission(anyLong(), anyLong());
+    }
+
+    /** 不同活动（默认活动指纹查询无命中）：正常 insert 并携带活动指纹，继续写轨迹与 outbox。 */
+    @Test
+    void submit_newActivity_insertsWithActivityFingerprint() {
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
+        when(sportRecordMapper.selectByActivityFingerprint(eq(100L), anyString(), eq(false))).thenReturn(null);
+        stubInsertReturnsId();
+
+        RecordSubmitDTO req = dto(2, 1);
+        inTx(() -> service.submit(req), true);
+
+        ArgumentCaptor<SportRecord> captor = ArgumentCaptor.forClass(SportRecord.class);
+        verify(sportRecordMapper).insert(captor.capture());
+        String expected = ActivityFingerprint.of(1, req.getStartTime(), req.getEndTime(),
+                req.getDistance(), req.getDuration(), req.getPoints());
+        assertEquals(expected, captor.getValue().getActivityFingerprint());
+        assertEquals(64, captor.getValue().getActivityFingerprint().length());
+        verify(recordOutbox).appendSubmission(100L, 100L);
+    }
+
+    /** 活动指纹：stripTrailingZeros 等价、忽略 speed/ele；运动类型/时间/点位任一变化则不同。 */
+    @Test
+    void activityFingerprint_normalizesNumbers_andIgnoresSpeedAndEle() {
+        LocalDateTime start = LocalDateTime.of(2024, 1, 2, 3, 4, 5);
+        LocalDateTime end = start.plusMinutes(20);
+        List<TrackPointDTO> points = List.of(
+                pt(0, "31.2300", "121.4737", 1_700_000_000_000L),
+                pt(1, "31.2305", "121.4738", 1_700_000_001_000L));
+        String base = ActivityFingerprint.of(1, start, end, new BigDecimal("2.0"), 1200, points);
+
+        assertEquals(base, ActivityFingerprint.of(1, start, end, new BigDecimal("2.00"), 1200, points));
+        TrackPointDTO decorated0 = pt(0, "31.2300", "121.4737", 1_700_000_000_000L);
+        decorated0.setSpeed(new BigDecimal("3.5"));
+        decorated0.setEle(BigDecimal.ZERO);
+        TrackPointDTO decorated1 = pt(1, "31.2305", "121.4738", 1_700_000_001_000L);
+        decorated1.setEle(new BigDecimal("12.50"));
+        assertEquals(base, ActivityFingerprint.of(1, start, end, new BigDecimal("2.0"), 1200,
+                List.of(decorated0, decorated1)));
+
+        assertNotEquals(base, ActivityFingerprint.of(2, start, end, new BigDecimal("2.0"), 1200, points));
+        assertNotEquals(base, ActivityFingerprint.of(1, start, end.plusSeconds(1), new BigDecimal("2.0"), 1200, points));
+        assertNotEquals(base, ActivityFingerprint.of(1, start, end, new BigDecimal("2.01"), 1200, points));
+        assertNotEquals(base, ActivityFingerprint.of(1, start, end, new BigDecimal("2.0"), 1200,
+                List.of(pt(0, "31.2300", "121.4737", 1_700_000_000_000L),
+                        pt(1, "31.2305", "121.4738", 1_700_000_002_000L))));
+    }
+
+    /**
+     * 申报指纹旧记录兼容：无 ele 的输入哈希与历史算法逐字节一致（固定 SHA-256 锚点）；
+     * 有 ele（含 0）追加分隔字段后可与无 ele 区分，不同 ele 也可区分。
+     */
+    @Test
+    void submissionFingerprint_withoutEle_matchesLegacyHash_andEleDistinguishes() {
+        RecordSubmitDTO req = new RecordSubmitDTO();
+        req.setRequestId("req-1");
+        req.setUserId(100L);
+        req.setSportType(1);
+        req.setVisibility(0);
+        req.setStartTime(LocalDateTime.of(2024, 1, 2, 3, 4, 5));
+        req.setEndTime(LocalDateTime.of(2024, 1, 2, 3, 24, 5));
+        req.setDistance(new BigDecimal("1.50"));
+        req.setDuration(1200);
+        TrackPointDTO p0 = pt(0, "31.2300", "121.4737", 1_700_000_000_000L);
+        TrackPointDTO p1 = pt(1, "31.2305", "121.4738", 1_700_000_001_000L);
+        p1.setSpeed(new BigDecimal("2.50"));
+        req.setPoints(List.of(p0, p1));
+
+        String legacy = SubmissionFingerprint.of(req, 1, 0);
+        assertEquals("4c696c60ebedf1fd97e3c8370bf911f91387a97850615a6d3efce5719b38c02d", legacy);
+
+        p0.setEle(BigDecimal.ZERO);
+        String zeroEle = SubmissionFingerprint.of(req, 1, 0);
+        assertNotEquals(legacy, zeroEle);
+        p0.setEle(null);
+        p1.setEle(new BigDecimal("2.50"));
+        String nonZeroEle = SubmissionFingerprint.of(req, 1, 0);
+        assertNotEquals(legacy, nonZeroEle);
+        assertNotEquals(zeroEle, nonZeroEle);
+        p1.setEle(null);
+        assertEquals(legacy, SubmissionFingerprint.of(req, 1, 0));
+    }
+
+    /** ele 全链路透传：批量 INSERT 中 0 原样保留、null 保持无数据，不被当作缺失/非法。 */
+    @Test
+    void submit_eleZeroAndNull_preservedThroughBatchInsert() {
+        when(sportRecordMapper.selectByRequestId(100L, "req-1", false)).thenReturn(null);
+        stubInsertReturnsId();
+        RecordSubmitDTO req = dto(2, 1);
+        req.getPoints().get(0).setEle(new BigDecimal("0.00"));
+
+        inTx(() -> service.submit(req), true);
+
+        verify(trackPointMapper).insertBatch(argThat(batch -> batch != null && batch.size() == 2
+                && batch.get(0).getEle() != null
+                && batch.get(0).getEle().compareTo(BigDecimal.ZERO) == 0
+                && batch.get(1).getEle() == null));
     }
 
     /** 未知运动类型（枚举外）→ 3007 拒绝，不落库 */

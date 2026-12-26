@@ -62,6 +62,7 @@ import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -179,15 +180,14 @@ public class SportRecordService {
             });
         }
 
-        int sportType = resolveSportType(dto.getSportType());
-        int visibility = resolveVisibility(dto.getVisibility());
-        String fingerprint = SubmissionFingerprint.of(dto, sportType, visibility);
-
         long tSelect = System.nanoTime();
         SportRecord existing = sportRecordMapper.selectByRequestId(dto.getUserId(), dto.getRequestId(), false);
         txRec.span("select", tSelect);
+
+        int sportType = resolveSportType(dto.getSportType());
+        int visibility = resolveVisibility(dto.getVisibility());
         if (existing != null) {
-            return replaySubmission(existing, fingerprint);
+            return replaySubmission(existing, SubmissionFingerprint.of(dto, sportType, visibility));
         }
         if (flowMetrics != null) {
             flowMetrics.checkAdmission();
@@ -223,6 +223,17 @@ public class SportRecordService {
         }
         validateTimeRationality(startTime, endTime, startTime != null && dto.getStartTime() == null);
 
+        // 1.4 申报内容指纹（同 requestId 改内容判 3008）与活动身份指纹（换 requestId 重新导入同活动定位原记录）：
+        //     请求指纹仍基于原始入参（兼容历史记录），活动指纹基于上面已推导/规范化的业务内容。
+        String fingerprint = SubmissionFingerprint.of(dto, sportType, visibility);
+        String activityFingerprint = ActivityFingerprint.of(
+                sportType, startTime, endTime, distance, duration, points);
+        SportRecord sameActivity = sportRecordMapper.selectByActivityFingerprint(
+                dto.getUserId(), activityFingerprint, false);
+        if (sameActivity != null) {
+            return duplicateActivity(sameActivity);
+        }
+
         // 2. 落 sport_record 主表（单表）：首次提交直接 INSERT status=VERIFYING / version=0，
         //    不再先 INSERT SUBMITTED 再在同一事务里 UPDATE——那条 UPDATE 只写了其他连接
         //    从未可见的中间态（规范「提交事务不落不可见中间态」）；SUBMITTED 保留为
@@ -230,6 +241,7 @@ public class SportRecordService {
         SportRecord record = new SportRecord();
         record.setRequestId(dto.getRequestId());
         record.setRequestFingerprint(fingerprint);
+        record.setActivityFingerprint(activityFingerprint);
         record.setUserId(dto.getUserId());
         record.setSportType(sportType);
         record.setStartTime(startTime);
@@ -244,11 +256,7 @@ public class SportRecordService {
         try {
             sportRecordMapper.insert(record);
         } catch (DuplicateKeyException e) {
-            SportRecord origin = sportRecordMapper.selectByRequestId(dto.getUserId(), dto.getRequestId(), true);
-            if (origin == null) {
-                throw new BizException(ResultCode.SYSTEM_ERROR, "幂等冲突但原记录查询失败");
-            }
-            return replaySubmission(origin, fingerprint);
+            return resolveInsertConflict(dto, fingerprint, activityFingerprint);
         }
         txRec.span("insertMain", tInsert);
 
@@ -304,6 +312,27 @@ public class SportRecordService {
         }
         return RecordSubmitResultDTO.of(existing.getId(), existing.getRequestId(),
                 existing.getStatus(), true, "重复提交，返回原结果");
+    }
+
+    /** 并发重复：先按请求键回查（同内容重放 / 改内容 3008）；再看是否撞的是活动唯一键。 */
+    private RecordSubmitResultDTO resolveInsertConflict(RecordSubmitDTO dto, String fingerprint,
+                                                        String activityFingerprint) {
+        SportRecord origin = sportRecordMapper.selectByRequestId(dto.getUserId(), dto.getRequestId(), true);
+        if (origin != null) {
+            return replaySubmission(origin, fingerprint);
+        }
+        SportRecord activityOrigin = sportRecordMapper.selectByActivityFingerprint(
+                dto.getUserId(), activityFingerprint, true);
+        if (activityOrigin != null) {
+            return duplicateActivity(activityOrigin);
+        }
+        throw new BizException(ResultCode.SYSTEM_ERROR, "幂等冲突但原记录查询失败");
+    }
+
+    /** 同一用户以新 requestId 重新导入同一活动：定位原记录，按重复提交（3004）返回，不新增记录/事件。 */
+    private RecordSubmitResultDTO duplicateActivity(SportRecord existing) {
+        return RecordSubmitResultDTO.of(existing.getId(), existing.getRequestId(),
+                existing.getStatus(), true, "检测到相同活动记录，已定位原记录");
     }
 
     private void measureAfterCommit(Runnable measurement) {
@@ -817,12 +846,13 @@ public class SportRecordService {
      * ≥10m 独立成段；在满 1000m 分段中标记最快/最慢公里。轨迹点为空优雅返回空切片。
      *
      * <p>归属校验（与 getRecordDetail/deleteRecord/appeal 同款，ADR-0007）：caller 非空且
-     * 非记录归属人 → 403 越权；caller=null（鉴权关闭降级态）放行。轨迹点按 seq ASC 读取；
-     * 已归档记录冷数据已迁走，热表读空同样优雅返回空切片（与申诉拒绝归档记录的口径一致）。</p>
+     * 非记录归属人 → 403 越权；caller=null（鉴权关闭降级态）放行。轨迹点按 seq ASC 读取，
+     * 按 archived 标志冷热路由：归档记录查 track_point_archive（带 recordId+userId 条件），
+     * 否则查热表 track_point。</p>
      *
      * @param recordId 记录 id
      * @param caller   调用者 userId（鉴权开启时为网关注入，关闭时为 null）
-     * @return 分段全景（splits 升序，hasElevationData 恒 false——track_point 无海拔列，零 DDL 红线）
+     * @return 分段全景（splits 升序，含分段/全程海拔增益与下降；无 valid 海拔时 hasElevationData=false）
      */
     public RecordSplitsDTO getRecordSplits(Long caller, Long recordId) {
         SportRecord record = sportRecordMapper.selectById(recordId);
@@ -832,11 +862,21 @@ public class SportRecordService {
         if (caller != null && !caller.equals(record.getUserId())) {
             throw new BizException(ResultCode.FORBIDDEN);
         }
-        List<TrackPoint> rows = trackPointMapper.selectList(new LambdaQueryWrapper<TrackPoint>()
-                .eq(TrackPoint::getRecordId, recordId)
-                .eq(TrackPoint::getUserId, record.getUserId())
-                .orderByAsc(TrackPoint::getSeq));
-        return buildRecordSplits(recordId, rows.stream().map(this::toDto).toList());
+        List<TrackPointDTO> pts;
+        if (Objects.equals(record.getArchived(), 1)) {
+            pts = trackPointArchiveMapper.selectList(new LambdaQueryWrapper<TrackPointArchive>()
+                            .eq(TrackPointArchive::getRecordId, recordId)
+                            .eq(TrackPointArchive::getUserId, record.getUserId())
+                            .orderByAsc(TrackPointArchive::getSeq))
+                    .stream().map(this::toHotPoint).map(this::toDto).toList();
+        } else {
+            pts = trackPointMapper.selectList(new LambdaQueryWrapper<TrackPoint>()
+                            .eq(TrackPoint::getRecordId, recordId)
+                            .eq(TrackPoint::getUserId, record.getUserId())
+                            .orderByAsc(TrackPoint::getSeq))
+                    .stream().map(this::toDto).toList();
+        }
+        return buildRecordSplits(recordId, pts);
     }
 
     /** 切片装配：点位 DTO 列表 → 分段全景（纯内存数学插值，零 DB 访问；供单测直测算法本体）。 */
@@ -864,6 +904,37 @@ public class SportRecordService {
             dto.setTotalElapsedSeconds((int) Math.round((lastTs - firstTs) / 1000.0));
         }
 
+        // 海拔（与 web/src/utils/splits.ts 同口径）：相邻点任一 ele 为 null 跳过；0 为合法值。
+        // 差值为正的累计为爬升、为负的累计为下降；归属段 = min(floor(前点累计路程/1000)+1,
+        // fullCount+1)（末尾余程段归 fullCount+1）。各段先按分四舍五入，总量为 splits 中各段之和。
+        int fullCount = (int) Math.floor(totalMeters / SPLIT_THRESHOLD_METERS);
+        boolean hasElevationData = false;
+        for (TrackPointDTO p : pts) {
+            if (p.getEle() != null) {
+                hasElevationData = true;
+                break;
+            }
+        }
+        Map<Integer, Double> gainBySplit = new HashMap<>();
+        Map<Integer, Double> lossBySplit = new HashMap<>();
+        if (hasElevationData) {
+            for (int j = 1; j < pts.size(); j++) {
+                BigDecimal prevEle = pts.get(j - 1).getEle();
+                BigDecimal curEle = pts.get(j).getEle();
+                if (prevEle == null || curEle == null) {
+                    continue;
+                }
+                double delta = curEle.doubleValue() - prevEle.doubleValue();
+                if (delta == 0.0) {
+                    continue;
+                }
+                int owner = Math.min((int) Math.floor(dist[j - 1] / SPLIT_THRESHOLD_METERS) + 1,
+                        fullCount + 1);
+                (delta > 0 ? gainBySplit : lossBySplit).merge(owner, Math.abs(delta), Double::sum);
+            }
+        }
+        dto.setHasElevationData(hasElevationData);
+
         // 逐阈值切片：i 为跨线段右端点游标（跨线相邻两点 P_{i-1}/P_i 间线性插值越线时刻）
         List<KilometerSplitDTO> fullSplits = new ArrayList<>();
         KilometerSplitDTO tail = null;
@@ -888,6 +959,16 @@ public class SportRecordService {
         if (tail != null) {
             fullSplits.add(tail);
         }
+        double totalElevationGain = 0.0;
+        double totalElevationLoss = 0.0;
+        for (KilometerSplitDTO split : fullSplits) {
+            split.setElevationGain(round2(gainBySplit.getOrDefault(split.getKm(), 0.0)));
+            split.setElevationLoss(round2(lossBySplit.getOrDefault(split.getKm(), 0.0)));
+            totalElevationGain += split.getElevationGain();
+            totalElevationLoss += split.getElevationLoss();
+        }
+        dto.setTotalElevationGain(round2(totalElevationGain));
+        dto.setTotalElevationLoss(round2(totalElevationLoss));
         dto.setSplits(fullSplits);
         if (fastestSlowest != null) {
             dto.setFastestKm(fastestSlowest[0]);
@@ -1880,6 +1961,7 @@ public class SportRecordService {
         tp.setSeq(p.getSeq() != null ? p.getSeq() : index);
         tp.setLat(p.getLat());
         tp.setLng(p.getLng());
+        tp.setEle(p.getEle());
         tp.setTs(p.getTs());
         tp.setSpeed(p.getSpeed());
         return tp;
@@ -1900,6 +1982,7 @@ public class SportRecordService {
         p.setSeq(a.getSeq());
         p.setLat(a.getLat());
         p.setLng(a.getLng());
+        p.setEle(a.getEle());
         p.setTs(a.getTs());
         p.setSpeed(a.getSpeed());
         return p;

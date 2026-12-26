@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { generateGpx, parseGpx } from '@/utils/gpx'
+import { generateGpx, parseGpx, parseGpxDetailed } from '@/utils/gpx'
 import type { TrackPointDTO } from '@/api/client'
 
 function pt(seq: number, lat: number, lng: number, ts: number): TrackPointDTO {
@@ -213,5 +213,57 @@ describe('gpx.ts 海拔增强（TASK-273）', () => {
     out.forEach((p, i) => {
       expect(p.ele).toBe(points[i].ele)
     })
+  })
+})
+
+describe('gpx.ts 诊断与边界海拔', () => {
+  const gpx = (body: string) => `<?xml version="1.0"?><gpx><trk><trkseg>${body}</trkseg></trk></gpx>`
+
+  it('parseGpxDetailed 统计缺失与无效时间戳，并保留既有合成 ts 规律', () => {
+    const xml = gpx(`
+  <trkpt lat="31.1" lon="121.1"><time>2023-11-14T22:13:20.000Z</time></trkpt>
+  <trkpt lat="31.2" lon="121.2"></trkpt>
+  <trkpt lat="31.3" lon="121.3"><time>not-a-date</time></trkpt>`)
+    const d = parseGpxDetailed(xml)
+    expect(d.points).toHaveLength(3)
+    expect(d.missingTimeCount).toBe(1)
+    expect(d.invalidTimeCount).toBe(1)
+    // 缺失/无效 ts 沿用 parseGpx 的合成规则：首点 ts + i*1000
+    expect(d.points[0].ts).toBe(1700000000000)
+    expect(d.points[1].ts).toBe(1700000001000)
+    expect(d.points[2].ts).toBe(1700000002000)
+    // parseGpx 复用 detailed，返回完全一致的数组
+    expect(parseGpx(xml)).toEqual(d.points)
+  })
+
+  it('全部时间戳有效时诊断计数为 0', () => {
+    const d = parseGpxDetailed(gpx(`
+  <trkpt lat="31.1" lon="121.1"><time>2023-11-14T22:13:20.000Z</time></trkpt>
+  <trkpt lat="31.2" lon="121.2"><time>2023-11-14T22:13:21.000Z</time></trkpt>`))
+    expect(d.missingTimeCount).toBe(0)
+    expect(d.invalidTimeCount).toBe(0)
+  })
+
+  it('<ele> 支持 0、负数与科学计数法；0 必须写入 ele（非缺省）', () => {
+    const d = parseGpxDetailed(gpx(`
+  <trkpt lat="31.1" lon="121.1"><ele>0</ele><time>2023-11-14T22:13:20.000Z</time></trkpt>
+  <trkpt lat="31.2" lon="121.2"><ele>-3.25</ele><time>2023-11-14T22:13:21.000Z</time></trkpt>
+  <trkpt lat="31.3" lon="121.3"><ele>1.25e3</ele><time>2023-11-14T22:13:22.000Z</time></trkpt>
+  <trkpt lat="31.4" lon="121.4"><ele>-2.5E-1</ele><time>2023-11-14T22:13:23.000Z</time></trkpt>`))
+    expect(d.points.map((p) => p.ele)).toEqual([0, -3.25, 1250, -0.25])
+    expect(d.points[0].ele).toBe(0)
+    expect(d.points[0]).toHaveProperty('ele')
+  })
+
+  it('generateGpx 对 0 海拔输出 <ele>0.0</ele> 且可往返还原', () => {
+    const points: TrackPointDTO[] = [
+      { seq: 0, lat: 31.230416, lng: 121.473701, ts: 1700000000000, ele: 0 },
+      { seq: 1, lat: 31.2305, lng: 121.4738, ts: 1700000001000, ele: -5.24 },
+    ]
+    const xml = generateGpx(points)
+    expect(xml).toContain('<ele>0.0</ele>')
+    const out = parseGpx(xml)
+    expect(out[0].ele).toBe(0)
+    expect(out[1].ele).toBe(-5.2)
   })
 })

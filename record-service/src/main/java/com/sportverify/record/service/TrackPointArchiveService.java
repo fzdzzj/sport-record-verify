@@ -187,6 +187,7 @@ public class TrackPointArchiveService {
         a.setSeq(p.getSeq());
         a.setLat(p.getLat());
         a.setLng(p.getLng());
+        a.setEle(p.getEle());
         a.setTs(p.getTs());
         a.setSpeed(p.getSpeed());
         return a;

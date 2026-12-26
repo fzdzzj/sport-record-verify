@@ -46,6 +46,14 @@ public class TrackPointDTO implements Serializable {
     @DecimalMax(value = "180", message = "经度超出范围")
     private BigDecimal lng;
 
+    /**
+     * 海拔（米，可选；0 是合法值，null 表示无数据）。
+     *
+     * <p>GPX &lt;ele&gt; 导入后随轨迹点持久化到热表/归档分片；不加下界约束，
+     * 允许海平面以下（负海拔）数据。</p>
+     */
+    private BigDecimal ele;
+
     /** 时间戳（毫秒，必填，非负） */
     @NotNull(message = "轨迹点 ts 不能为空")
     @DecimalMin(value = "0", message = "轨迹点 ts 不能为负")

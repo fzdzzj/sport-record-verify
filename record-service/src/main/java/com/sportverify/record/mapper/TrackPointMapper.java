@@ -28,9 +28,9 @@ public interface TrackPointMapper extends BaseMapper<TrackPoint> {
      * 多值 INSERT 不经过 MP 的 ASSIGN_ID 回填。</p>
      */
     @Insert("<script>"
-            + "INSERT INTO track_point (id, record_id, user_id, seq, lat, lng, ts, speed) VALUES "
+            + "INSERT INTO track_point (id, record_id, user_id, seq, lat, lng, ele, ts, speed) VALUES "
             + "<foreach collection='list' item='p' separator=','>"
-            + "(#{p.id}, #{p.recordId}, #{p.userId}, #{p.seq}, #{p.lat}, #{p.lng}, #{p.ts}, #{p.speed})"
+            + "(#{p.id}, #{p.recordId}, #{p.userId}, #{p.seq}, #{p.lat}, #{p.lng}, #{p.ele}, #{p.ts}, #{p.speed})"
             + "</foreach>"
             + "</script>")
     int insertBatch(@Param("list") List<TrackPoint> points);

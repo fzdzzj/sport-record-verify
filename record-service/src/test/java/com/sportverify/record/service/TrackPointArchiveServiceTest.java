@@ -222,7 +222,10 @@ class TrackPointArchiveServiceTest {
                         && Long.valueOf(5L).equals(batch.get(0).getRecordId())
                         && Long.valueOf(100L).equals(batch.get(0).getUserId())
                         && Integer.valueOf(0).equals(batch.get(0).getSeq())
-                        && Integer.valueOf(1).equals(batch.get(1).getSeq())));
+                        && Integer.valueOf(1).equals(batch.get(1).getSeq())
+                        && batch.get(0).getEle() != null
+                        && BigDecimal.ZERO.compareTo(batch.get(0).getEle()) == 0
+                        && new BigDecimal("12.34").equals(batch.get(1).getEle())));
         verify(trackPointMapper, times(1)).delete(any());
         verify(sportRecordMapper, times(1)).update(any(), any());
         assertEquals(1.0, meterRegistry.get("track.archive.migrated.records").counter().count(), 0.0001);
@@ -313,6 +316,7 @@ class TrackPointArchiveServiceTest {
             p.setSeq(i);
             p.setLat(new BigDecimal("31.2300"));
             p.setLng(new BigDecimal("121.4737"));
+            p.setEle(i == 0 ? BigDecimal.ZERO : new BigDecimal("12.34"));
             p.setTs(1_700_000_000_000L + i);
             p.setSpeed(new BigDecimal("1.5"));
             list.add(p);

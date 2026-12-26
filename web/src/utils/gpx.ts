@@ -5,6 +5,15 @@ export interface GpxOptions {
   creator?: string
 }
 
+/** GPX 解析诊断：points 为补齐 seq/ts/speed 后的轨迹点；时间戳异常计数供导入预览警示。 */
+export interface GpxParseDiagnostics {
+  points: TrackPointDTO[]
+  /** 缺少 <time> 的点数（parseGpx 已按首点递推合成 ts，需用本计数提示用户） */
+  missingTimeCount: number
+  /** <time> 存在但无法解析为日期（Date.parse 为 NaN）的点数（同样按缺失合成 ts） */
+  invalidTimeCount: number
+}
+
 /**
  * XML 转义：覆盖文本节点与属性值所需的 5 个字符（& < > " '）。
  * 顺序：& 必须最先替换，避免二次转义。
@@ -69,11 +78,26 @@ export function generateGpx(points: TrackPointDTO[], opts?: GpxOptions): string 
  * <p>异常防御：输入为空/非字符串 → 格式错误；解析不到任何 trkpt → 格式错误（同时给出已解析
  * 到的行级提示以便排查）；经纬度缺失的点跳过但若最终零有效点仍报错。</p>
  *
+ * <p>诊断能力见 {@link parseGpxDetailed}；本函数保持既有签名与行为，仅返回 points 数组。</p>
+ *
  * @param xmlString GPX 文件文本
  * @returns {@code TrackPointDTO[]}（seq 升序，与文档序一致）
  * @throws Error 输入空/非法，或未解析到任何有效 trkpt
  */
 export function parseGpx(xmlString: string): TrackPointDTO[] {
+  return parseGpxDetailed(xmlString).points
+}
+
+/**
+ * 解析 GPX 并返回诊断信息：在 {@link parseGpx} 的轨迹点之外，额外统计
+ * 缺失时间戳（无 &lt;time&gt;）与无效时间戳（有 &lt;time&gt; 但无法解析）的点数。
+ * 两类点在 points 中都会沿用既有逻辑合成 ts，因此页面必须把该计数传给
+ * track-analysis 摘要，不能只从合成后的 ts 推断「时间戳都有效」。
+ *
+ * <p>&lt;ele&gt; 文本支持 0、负数与科学计数法（Number 解析 + Number.isFinite 校验）；
+ * 缺失/非法海拔省略 ele 字段，0 仍会写入 ele（不能用真值判断）。</p>
+ */
+export function parseGpxDetailed(xmlString: string): GpxParseDiagnostics {
   if (!xmlString || typeof xmlString !== 'string' || !xmlString.trim()) {
     throw new Error('parseGpx: 输入为空或非法 GPX 内容')
   }
@@ -81,11 +105,14 @@ export function parseGpx(xmlString: string): TrackPointDTO[] {
   // 逐个 <trkpt ...>...</trkpt> 节点：非贪婪跨点捕获（属性段 + 内部子元素段）
   const trkptRe = /<trkpt([^>]*)>([\s\S]*?)<\/trkpt>/g
   const timeRe = /<time>\s*([^<]+?)\s*<\/time>/
-  const eleRe = /<ele>\s*([-\d.]+)\s*<\/ele>/
+  // 捕获任意非标签文本后交给 Number 解析，从而覆盖 0、负数与 1.2e3 / -2.5E-1 等科学计数法
+  const eleRe = /<ele>\s*([^<]+?)\s*<\/ele>/
   const latAttrRe = /lat\s*=\s*["']([^"']+)["']/
   const lonAttrRe = /lon\s*=\s*["']([^"']+)["']/
 
   const parsed: { lat: number; lng: number; ts: number; ele?: number }[] = []
+  let missingTimeCount = 0
+  let invalidTimeCount = 0
   let m: RegExpExecArray | null
   while ((m = trkptRe.exec(xmlString)) !== null) {
     const attrs = m[1] || ''
@@ -107,14 +134,18 @@ export function parseGpx(xmlString: string): TrackPointDTO[] {
       const t = Date.parse(timeMatch[1].trim())
       if (!Number.isNaN(t)) {
         ts = t
+      } else {
+        invalidTimeCount++
       }
+    } else {
+      missingTimeCount++
     }
     const item: { lat: number; lng: number; ts: number; ele?: number } = { lat, lng, ts }
     // TASK-273 海拔增强：<ele> 存在且为有限数值时填入 point.ele，缺失/非法省略
     const eleMatch = eleRe.exec(body)
     if (eleMatch) {
-      const ele = Number.parseFloat(eleMatch[1])
-      if (Number.isFinite(ele)) {
+      const ele = Number(eleMatch[1].trim())
+      if (eleMatch[1].trim() !== '' && Number.isFinite(ele)) {
         item.ele = ele
       }
     }
@@ -126,7 +157,7 @@ export function parseGpx(xmlString: string): TrackPointDTO[] {
   }
 
   // 补齐 seq 文档序、缺时间戳点按首点偏移递推、相邻点 speed（m/s）
-  return parsed.map((p, i) => {
+  const points = parsed.map((p, i) => {
     const seq = i
     const prev = parsed[i - 1]
     let ts = p.ts
@@ -151,6 +182,7 @@ export function parseGpx(xmlString: string): TrackPointDTO[] {
     }
     return point
   })
+  return { points, missingTimeCount, invalidTimeCount }
 }
 
 /** 两点球面距离（米，Haversine；R=6371000，与后端推导同公式同常量）。 */

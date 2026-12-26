@@ -29,6 +29,9 @@ public class SportRecord {
     /** 规范化申报内容指纹，迁移前记录为空。 */
     private String requestFingerprint;
 
+    /** 活动身份指纹（已推导后的运动类型/起止时间/距离/时长/点位序列；用户内唯一，旧记录为空）。 */
+    private String activityFingerprint;
+
     /** 所属用户（轨迹分片路由键来源） */
     private Long userId;
 
