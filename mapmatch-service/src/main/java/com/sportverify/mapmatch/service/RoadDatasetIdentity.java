@@ -39,24 +39,35 @@ final class RoadDatasetIdentity {
     private RoadDatasetIdentity() {
     }
 
-    /** 一条实际导入道路边（摘要输入）：osm_way_id、highway_type、road_level、ST_AsText(geom)。 */
+    /**
+     * 一条实际导入道路边（摘要输入）。
+     *
+     * @param osmWayId OSM way 原始 ID
+     * @param highwayType OSM highway 标签原值
+     * @param roadLevel 道路等级 1-5
+     * @param geomWkt ST_AsText(geom) 的 WKT 文本
+     */
     record Edge(long osmWayId, String highwayType, int roadLevel, String geomWkt) {
     }
 
-    /** 新元数据行解析结果：sourceOsmSha256 为裸 64 位小写十六进制。 */
+    /**
+     * 新元数据行解析结果。
+     *
+     * @param roadDatasetId 规范化的实际路网 ID
+     * @param sourceOsmSha256 裸 64 位小写十六进制源文件哈希
+     */
     record Metadata(String roadDatasetId, String sourceOsmSha256) {
     }
 
     /**
      * 表注释解析结果。
      *
-     * @param legacyPrefixed       注释是否带旧 sports-dataset: 前缀
-     * @param legacyVersion        旧 API roadDatasetVersion 兼容镜像（旧注释后缀原样保留）
-     * @param sourceOsmSha256      仅旧 sports-dataset:sha256:<64hex> 注释时非空
-     * @param explicitRoadDatasetId 注释里已给出的实际 ID（新格式，或 sports-dataset:sports-roadnet:v1:<hex>）
+     * @param legacyPrefixed 注释是否带旧 sports-dataset: 前缀
+     * @param legacyVersion 旧 API roadDatasetVersion 兼容镜像（旧注释后缀原样保留）
+     * @param sourceOsmSha256 仅旧 sports-dataset:sha256:&lt;64hex&gt; 注释时非空
+     * @param explicitRoadDatasetId 注释里已给出的实际 ID（新格式，或 sports-dataset:sports-roadnet:v1:&lt;hex&gt;）
      */
-    record ParsedComment(boolean legacyPrefixed, String legacyVersion, String sourceOsmSha256,
-                         String explicitRoadDatasetId) {
+    record ParsedComment(boolean legacyPrefixed, String legacyVersion, String sourceOsmSha256, String explicitRoadDatasetId) {
         static ParsedComment empty() {
             return new ParsedComment(false, null, null, null);
         }

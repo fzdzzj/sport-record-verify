@@ -160,7 +160,13 @@ public class MapMatchService {
         return result;
     }
 
-    /** 解析后的路网身份（从同一 REPEATABLE_READ 快照读取，或旧库从当前 road_edge 计算）。 */
+    /**
+     * 解析后的路网身份（从同一 REPEATABLE_READ 快照读取，或旧库从当前 road_edge 计算）。
+     *
+     * @param roadDatasetId  live road_edge 实际边集摘要对应的路网 ID
+     * @param sourceOsmSha256 原始 OSM XML 源文件 SHA-256（无可靠来源时可为空）
+     * @param legacyVersion  旧 API 字段兼容镜像（旧版导入/旧库保留旧注释，新导入等于实际 ID）
+     */
     private record RoadDataset(String roadDatasetId, String sourceOsmSha256, String legacyVersion) {
     }
 
