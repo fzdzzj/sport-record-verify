@@ -8,7 +8,8 @@
 
       <div class="flex gap-2 mb-4">
         <a-input v-model:value="recordId" placeholder="recordId" style="width:180px" />
-        <a-button type="primary" :loading="loading" @click="load">加载轨迹</a-button>
+        <!-- 加载期间允许输入另一记录并立即切换；旧请求由 loadSeq 丢弃，避免按钮 loading 吞掉切换点击。 -->
+        <a-button type="primary" @click="load">加载轨迹</a-button>
       </div>
 
       <a-alert

@@ -23,7 +23,7 @@ test.describe('顶栏导航（route-mock）', () => {
     // 判定/申诉/点赞
     await navBtn(/判定\/申诉\/点赞/).click()
     await expect(page).toHaveURL(/\/verdict/)
-    await expect(page.getByText('判定结果轮询 & 申诉 & 点赞')).toBeVisible()
+    await expect(page.getByText('判定结果、申诉与计榜进度')).toBeVisible()
 
     // 好友（列表按「刷新列表」按钮触发加载）
     await navBtn(/好\s*友/).click()
