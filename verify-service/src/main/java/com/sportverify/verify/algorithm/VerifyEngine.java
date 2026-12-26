@@ -137,6 +137,7 @@ public class VerifyEngine {
         VerdictResult result = VerdictResult.builder()
                 .verdict(verdict)
                 .score(score)
+                .businessReason(BusinessReasonClassifier.classify(hits, outcomes))
                 .verifiedDistanceKm(verifiedDistanceKm(pre.getValidDistanceMeters()))
                 .verifiedDurationSeconds((int) Math.min(Integer.MAX_VALUE, pre.getCoveredDurationMillis() / 1000L))
                 .validCoverageRatio(pre.getSampleSpanMillis() == 0 ? BigDecimal.ZERO.setScale(4)

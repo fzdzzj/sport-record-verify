@@ -23,7 +23,8 @@ public interface VerificationResultMapper extends BaseMapper<VerificationResult>
     @Update("UPDATE verification_result SET verdict = #{verdict}, " +
             "initial_verdict = COALESCE(initial_verdict, #{verdict}), score = #{score}, " +
             "verified_distance_km = #{verifiedDistanceKm}, verified_duration_seconds = #{verifiedDurationSeconds}, " +
-            "valid_coverage_ratio = #{validCoverageRatio}, rule_hits = #{ruleHits}, checked_at = #{checkedAt} " +
+            "valid_coverage_ratio = #{validCoverageRatio}, business_reason_code = #{businessReasonCode}, " +
+            "rule_hits = #{ruleHits}, checked_at = #{checkedAt} " +
             "WHERE record_id = #{recordId} AND verdict = 0")
     int finalizeVerifying(VerificationResult result);
 

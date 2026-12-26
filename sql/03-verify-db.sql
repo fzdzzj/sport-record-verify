@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS `verification_result` (
     `verified_distance_km` DECIMAL(8, 2) DEFAULT NULL COMMENT '初判核定里程（公里），NULL 表示历史未核定',
     `verified_duration_seconds` INT DEFAULT NULL COMMENT '有效轨迹核定时长（秒）',
     `valid_coverage_ratio` DECIMAL(5,4) DEFAULT NULL COMMENT '有效采样时间覆盖率',
+    `business_reason_code` VARCHAR(32) DEFAULT NULL COMMENT '稳定业务原因码（初判；历史行可为空）',
     `rule_hits`  JSON         DEFAULT NULL COMMENT '命中规则证据明细（见 §5.2）',
     `checked_at` DATETIME     DEFAULT NULL COMMENT '判定时间',
     PRIMARY KEY (`record_id`)

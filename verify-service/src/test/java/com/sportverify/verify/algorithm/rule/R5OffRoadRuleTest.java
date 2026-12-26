@@ -3,6 +3,7 @@ package com.sportverify.verify.algorithm.rule;
 import com.sportverify.api.mapmatch.MapMatchApi;
 import com.sportverify.api.mapmatch.dto.MapMatchRequestDTO;
 import com.sportverify.api.mapmatch.dto.MapMatchResultDTO;
+import com.sportverify.api.verify.BusinessReason;
 import com.sportverify.api.record.dto.TrackPointDTO;
 import com.sportverify.verify.algorithm.RuleLevel;
 import com.sportverify.verify.algorithm.TrackPreprocessor;
@@ -126,6 +127,31 @@ class R5OffRoadRuleTest {
     }
 
     @Test
+    void 离路比例边界_证据计数与四舍五入稳定() {
+        MapMatchApi boundaryApi = new MapMatchApi() {
+            @Override
+            public com.sportverify.common.result.Result<MapMatchResultDTO> match(MapMatchRequestDTO request) {
+                return com.sportverify.common.result.Result.success(new MapMatchResultDTO(
+                        0.445, 0.555, 37.59, 120.55, 200, 200, 200, "ds-test"));
+            }
+        };
+        R5OffRoadRule rule = new R5OffRoadRule(boundaryApi);
+        RuleHit hit = rule.evaluate(toEnginePoints(trackPoints(5)), rules(), threshold());
+        assertThat(hit).isNotNull();
+        assertThat(hit.getDetail()).contains("off-road ratio 0.56 over 111/200 points");
+    }
+
+    @Test
+    void 阈值等值_0点50不命中_0点80仍为SOFT() {
+        R5OffRoadRule softBoundary = new R5OffRoadRule(stubApi(0.50, null));
+        assertThat(softBoundary.evaluate(toEnginePoints(trackPoints(20)), rules(), threshold())).isNull();
+        R5OffRoadRule hardBoundary = new R5OffRoadRule(stubApi(0.80, null));
+        RuleHit hit = hardBoundary.evaluate(toEnginePoints(trackPoints(20)), rules(), threshold());
+        assertThat(hit).isNotNull();
+        assertThat(hit.getLevel()).isEqualTo(RuleLevel.SOFT);
+    }
+
+    @Test
     void mapmatch不可用_降级不命中_不抛异常() {
         R5OffRoadRule rule = new R5OffRoadRule(stubApi(0, new RuntimeException("匹配服务熔断降级")));
         assertThat(rule.evaluate(toEnginePoints(trackPoints(20)), rules(), threshold())).isNull();
@@ -139,6 +165,7 @@ class R5OffRoadRuleTest {
         assertThat(result.getHits()).extracting(RuleHit::getRule).containsExactly("R5_OFFROAD");
         assertThat(result.getVerdict()).isEqualTo(com.sportverify.api.verify.Verdict.REJECTED); // soft-only-reject 默认 true
         assertThat(result.getScore()).isEqualTo(60); // 50 + 10×1 个 SOFT
+        assertThat(result.getBusinessReason()).isEqualTo(BusinessReason.RULE_HIT);
     }
 
     @Test
@@ -148,6 +175,55 @@ class R5OffRoadRuleTest {
         VerdictResult result = engine.verify(trackPoints(20), new VerifyProperties());
         assertThat(result.getVerdict()).isEqualTo(com.sportverify.api.verify.Verdict.REJECTED);
         assertThat(result.getScore()).isEqualTo(70); // 50 + 20×1 个 HARD
+        assertThat(result.getBusinessReason()).isEqualTo(BusinessReason.RULE_HIT);
+    }
+
+    @Test
+    void 引擎聚合_R5无近邻道路_业务原因为地图覆盖不足() {
+        MapMatchApi noRoads = new MapMatchApi() {
+            @Override
+            public com.sportverify.common.result.Result<MapMatchResultDTO> match(MapMatchRequestDTO request) {
+                MapMatchResultDTO dto = new MapMatchResultDTO(0, 1, 300, 300,
+                        request.getPoints().size(), request.getPoints().size(), 0, "ds-test");
+                return com.sportverify.common.result.Result.success(dto);
+            }
+        };
+        VerifyEngine engine = new VerifyEngine(new TrackPreprocessor(),
+                List.of(new R5OffRoadRule(noRoads)));
+        VerdictResult result = engine.verify(trackPoints(20), new VerifyProperties());
+        assertThat(result.getVerdict()).isEqualTo(com.sportverify.api.verify.Verdict.PASSED);
+        assertThat(result.getRuleOutcomes().get("R5_OFFROAD")).isEqualTo("SKIPPED_NO_NEARBY_ROADS");
+        assertThat(result.getBusinessReason()).isEqualTo(BusinessReason.MAP_COVERAGE_INSUFFICIENT);
+    }
+
+    @Test
+    void 引擎聚合_R5服务不可用_业务原因为匹配服务不可用() {
+        R5OffRoadRule r5 = new R5OffRoadRule(stubApi(0, new RuntimeException("mapmatch down")));
+        VerifyEngine engine = new VerifyEngine(new TrackPreprocessor(), List.of(r5));
+        VerdictResult result = engine.verify(trackPoints(20), new VerifyProperties());
+        assertThat(result.getVerdict()).isEqualTo(com.sportverify.api.verify.Verdict.PASSED);
+        assertThat(result.getRuleOutcomes().get("R5_OFFROAD")).isEqualTo("SKIPPED_MAPMATCH_UNAVAILABLE");
+        assertThat(result.getBusinessReason()).isEqualTo(BusinessReason.MATCHING_SERVICE_UNAVAILABLE);
+    }
+
+    @Test
+    void 引擎聚合_R5空响应_业务原因为匹配服务不可用() {
+        R5OffRoadRule r5 = new R5OffRoadRule(nullResultApi());
+        VerifyEngine engine = new VerifyEngine(new TrackPreprocessor(), List.of(r5));
+        VerdictResult result = engine.verify(trackPoints(20), new VerifyProperties());
+        assertThat(result.getVerdict()).isEqualTo(com.sportverify.api.verify.Verdict.PASSED);
+        assertThat(result.getRuleOutcomes().get("R5_OFFROAD")).isEqualTo("SKIPPED_MAPMATCH_EMPTY_RESPONSE");
+        assertThat(result.getBusinessReason()).isEqualTo(BusinessReason.MATCHING_SERVICE_UNAVAILABLE);
+    }
+
+    @Test
+    void 引擎聚合_R5点数不足_业务原因为轨迹质量不足() {
+        R5OffRoadRule r5 = new R5OffRoadRule(stubApi(0.9, null));
+        VerifyEngine engine = new VerifyEngine(new TrackPreprocessor(), List.of(r5));
+        VerdictResult result = engine.verify(trackPoints(4), new VerifyProperties());
+        assertThat(result.getVerdict()).isEqualTo(com.sportverify.api.verify.Verdict.PASSED);
+        assertThat(result.getRuleOutcomes().get("R5_OFFROAD")).isEqualTo("SKIPPED_TOO_FEW_POINTS");
+        assertThat(result.getBusinessReason()).isEqualTo(BusinessReason.TRACK_QUALITY_INSUFFICIENT);
     }
 
     // ==================== TASK-250 D8 连续降级可观测告警 ====================

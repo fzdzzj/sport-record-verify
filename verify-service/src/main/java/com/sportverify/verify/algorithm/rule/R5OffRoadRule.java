@@ -13,7 +13,10 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -114,9 +117,15 @@ public class R5OffRoadRule implements Rule {
         }
 
         double ratio = result.getOffRoadRatio();
-        String detail = String.format(
-                "off-road ratio %.2f over %d/%d points, avg %.0fm, max %.0fm",
-                ratio, Math.round(ratio * result.getSampledPoints()), result.getSampledPoints(),
+        int sampled = result.getSampledPoints();
+        int matched = (int) Math.max(0, Math.min(sampled,
+                Math.round(result.getMatchedRatio() * sampled)));
+        int offRoad = sampled - matched;
+        String ratioText = BigDecimal.valueOf(sampled == 0 ? 0 : (double) offRoad / sampled)
+                .setScale(2, RoundingMode.HALF_UP).toPlainString();
+        String detail = String.format(Locale.ROOT,
+                "off-road ratio %s over %d/%d points, avg %.0fm, max %.0fm",
+                ratioText, offRoad, sampled,
                 result.getAvgOffRoadDistance(), result.getMaxOffRoadDistance());
 
         // 极端偏离（超 HARD 阈值）升级硬证据：整段悬浮作弊特征明确，直接拒绝

@@ -52,7 +52,7 @@ echo "[2/4] 下载 OSM 路网切片（BBOX=$BBOX，已存在则跳过，FORCE=1 
 if [ ! -s "$OSM_FILE" ] || [ "${FORCE:-0}" = "1" ]; then
   # Overpass QL：取范围内白名单 highway 的 way（含步行/骑行道，降低沿河/公园真实轨迹误判），
   # (._;>;) 递归补齐 way 引用的 node，out body 输出完整 XML
-  QUERY='[out:xml][timeout:180];way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|road|pedestrian|footway|cycleway|path|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$"]('"$BBOX"');(._;>;);out body;'
+  QUERY='[out:xml][timeout:180];way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|road|pedestrian|footway|cycleway|path|track|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$"]('"$BBOX"');(._;>;);out body;'
   curl -sf --retry 2 -m 600 "$OVERPASS_URL" --data-urlencode "data=$QUERY" -o "$OSM_FILE"
   echo "      已下载：$(ls -lh "$OSM_FILE" | awk '{print $5}') → $OSM_FILE"
 else

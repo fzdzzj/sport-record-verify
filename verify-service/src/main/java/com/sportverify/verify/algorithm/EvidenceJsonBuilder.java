@@ -34,6 +34,10 @@ public final class EvidenceJsonBuilder {
         Map<String, Object> evidence = new LinkedHashMap<>();
         evidence.put("verdict", result.getVerdict().name());
         evidence.put("score", result.getScore());
+        evidence.put("businessReasonCode",
+                result.getBusinessReason() == null ? null : result.getBusinessReason().name());
+        evidence.put("businessReasonLabel",
+                result.getBusinessReason() == null ? null : result.getBusinessReason().label());
         evidence.put("hits", result.getHits());
         evidence.put("engineVersion", result.getEngineVersion());
         evidence.put("ruleVersion", result.getRuleVersion());

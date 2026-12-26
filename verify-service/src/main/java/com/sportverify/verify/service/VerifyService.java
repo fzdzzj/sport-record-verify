@@ -11,6 +11,7 @@ import com.sportverify.api.record.dto.SportRecordDTO;
 import com.sportverify.api.record.dto.StatusCallbackDTO;
 import com.sportverify.api.record.dto.TrackPointDTO;
 import com.sportverify.api.verify.AppealStatus;
+import com.sportverify.api.verify.BusinessReason;
 import com.sportverify.api.verify.Verdict;
 import com.sportverify.api.verify.dto.AppealCreateDTO;
 import com.sportverify.api.verify.dto.AppealCaseDTO;
@@ -21,7 +22,9 @@ import com.sportverify.common.exception.BizException;
 import com.sportverify.common.result.Result;
 import com.sportverify.common.result.ResultCode;
 import com.sportverify.verify.algorithm.EvidenceJsonBuilder;
+import com.sportverify.verify.algorithm.BusinessReasonClassifier;
 import com.sportverify.verify.algorithm.VerifyEngine;
+import com.sportverify.verify.algorithm.model.RuleHit;
 import com.sportverify.verify.algorithm.model.VerdictResult;
 import com.sportverify.verify.config.RulesSnapshotCodec;
 import com.sportverify.verify.entity.Appeal;
@@ -35,7 +38,10 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -198,6 +204,14 @@ public class VerifyService {
             dto.setInitialVerdict(extractInitialVerdict(row.getRuleHits(), row.getVerdict()));
         }
         dto.setDecisionReasons(DecisionReasonTranslator.translate(row.getRuleHits(), objectMapper));
+        BusinessReason reason = BusinessReason.fromCode(row.getBusinessReasonCode());
+        if (reason == null) {
+            reason = resolveLegacyBusinessReason(row);
+        }
+        if (reason != null) {
+            dto.setBusinessReasonCode(reason.name());
+            dto.setBusinessReasonLabel(reason.label());
+        }
         return dto;
     }
 
@@ -360,6 +374,7 @@ public class VerifyService {
                 .recordId(recordId)
                 .verdict(Verdict.fromCode(row.getVerdict()))
                 .score(row.getScore() == null ? 0 : row.getScore())
+                .businessReason(BusinessReason.fromCode(row.getBusinessReasonCode()))
                 .verifiedDistanceKm(row.getVerifiedDistanceKm())
                 .verifiedDurationSeconds(row.getVerifiedDurationSeconds())
                 .validCoverageRatio(row.getValidCoverageRatio())
@@ -375,6 +390,8 @@ public class VerifyService {
         entity.setVerifiedDistanceKm(result.getVerifiedDistanceKm());
         entity.setVerifiedDurationSeconds(result.getVerifiedDurationSeconds());
         entity.setValidCoverageRatio(result.getValidCoverageRatio());
+        entity.setBusinessReasonCode(result.getBusinessReason() == null
+                ? null : result.getBusinessReason().name());
         try {
             entity.setRuleHits(EvidenceJsonBuilder.build(result, objectMapper));
         } catch (Exception e) {
@@ -382,6 +399,40 @@ public class VerifyService {
         }
         entity.setCheckedAt(LocalDateTime.now());
         return entity;
+    }
+
+    /** 历史判定没有独立业务原因列时，从已保存的证据 JSON 兜底归类。 */
+    private BusinessReason resolveLegacyBusinessReason(VerificationResult row) {
+        if (row.getRuleHits() == null || row.getRuleHits().isBlank()) {
+            return null;
+        }
+        try {
+            com.fasterxml.jackson.databind.JsonNode evidence = objectMapper.readTree(row.getRuleHits());
+            List<RuleHit> hits = new ArrayList<>();
+            for (com.fasterxml.jackson.databind.JsonNode node : evidence.path("hits")) {
+                String rule = node.path("rule").asText(null);
+                if (rule == null) {
+                    continue;
+                }
+                RuleHit hit = new RuleHit();
+                hit.setRule(rule);
+                String level = node.path("level").asText(null);
+                if (level != null) {
+                    hit.setLevel(com.sportverify.verify.algorithm.RuleLevel.valueOf(level));
+                }
+                hit.setDetail(node.path("detail").asText(null));
+                hits.add(hit);
+            }
+            Map<String, String> outcomes = new LinkedHashMap<>();
+            com.fasterxml.jackson.databind.JsonNode outcomeNode = evidence.path("ruleOutcomes");
+            if (outcomeNode.isObject()) {
+                outcomeNode.fields().forEachRemaining(entry -> outcomes.put(entry.getKey(), entry.getValue().asText()));
+            }
+            return BusinessReasonClassifier.classify(hits, outcomes);
+        } catch (Exception e) {
+            log.warn("历史校验证据无法归类业务原因：recordId={}", row.getRecordId(), e);
+            return null;
+        }
     }
 
     /** verdict → record 终态（PASSED/REJECTED ↔ PASSED/REJECTED；终判复用同映射） */

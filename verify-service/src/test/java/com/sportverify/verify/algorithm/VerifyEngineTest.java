@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sportverify.api.record.SportType;
 import com.sportverify.api.record.dto.TrackPointDTO;
 import com.sportverify.api.verify.Verdict;
+import com.sportverify.api.verify.BusinessReason;
 import com.sportverify.verify.algorithm.model.Point;
 import com.sportverify.verify.algorithm.model.RuleHit;
 import com.sportverify.verify.algorithm.model.VerdictResult;
@@ -49,6 +50,7 @@ class VerifyEngineTest {
         VerdictResult r = engine.verify(points, new VerifyProperties());
         assertEquals(Verdict.PASSED, r.getVerdict());
         assertEquals(50, r.getScore());
+        assertEquals(BusinessReason.NONE, r.getBusinessReason());
         assertTrue(r.getHits().isEmpty(), "真实轨迹不应产生规则命中");
         assertTrue(r.isFinal());
     }
@@ -145,6 +147,7 @@ class VerifyEngineTest {
                 h -> "R4_DISTANCE".equals(h.getRule()) && h.getLevel() == RuleLevel.SOFT));
         assertEquals(Verdict.PASSED, r.getVerdict());
         assertEquals(60, r.getScore()); // 50 + 10×1(SOFT)
+        assertEquals(BusinessReason.NONE, r.getBusinessReason());
     }
 
     @Test
@@ -187,6 +190,7 @@ class VerifyEngineTest {
         assertTrue(r.getHits().stream().anyMatch(
                 h -> "R2_ACCEL".equals(h.getRule()) && h.getLevel() == RuleLevel.SOFT));
         assertEquals(Verdict.REJECTED, r.getVerdict());
+        assertEquals(BusinessReason.TRACK_QUALITY_INSUFFICIENT, r.getBusinessReason());
     }
 
     // ==================== E25（TASK-256）：R2 首区间伪尖峰净化 ====================
@@ -320,6 +324,33 @@ class VerifyEngineTest {
         assertTrue(node.get("preprocess").has("pointsTotal"));
         assertTrue(node.get("preprocess").has("driftRemoved"));
         assertTrue(node.get("preprocess").has("driftRatio"));
+        assertEquals("RULE_HIT", node.get("businessReasonCode").asText());
+        assertEquals("规则确实命中", node.get("businessReasonLabel").asText());
+    }
+
+    /** 真实设备跳变模式的最小脱敏夹具：静止重复点后单点跳变，仅 R2 SOFT 命中。 */
+    @Test
+    void r2StationaryRepeatThenJump_businessReasonIsTrackQuality() {
+        List<TrackPointDTO> points = new ArrayList<>();
+        long ts = 1_700_000_000_000L;
+        double lat = 48.1985000;
+        double lng = 16.3665000;
+        for (int step = 0; step < 4; step++) {
+            for (int repeat = 0; repeat < 4; repeat++) {
+                int seq = step * 4 + repeat;
+                TrackPointDTO point = new TrackPointDTO();
+                point.setSeq(seq);
+                point.setLat(BigDecimal.valueOf(lat + step * 0.00005));
+                point.setLng(BigDecimal.valueOf(lng));
+                point.setTs(ts + seq * 1000L);
+                points.add(point);
+            }
+        }
+        VerdictResult r = engine.verify(points, new VerifyProperties(), SportType.CYCLING);
+        assertEquals(Verdict.REJECTED, r.getVerdict());
+        assertTrue(r.getHits().stream().anyMatch(
+                h -> "R2_ACCEL".equals(h.getRule()) && h.getLevel() == RuleLevel.SOFT));
+        assertEquals(BusinessReason.TRACK_QUALITY_INSUFFICIENT, r.getBusinessReason());
     }
 
     /** TASK-254 E11 后半（R3）：单规则异常隔离——stub 一条 evaluate 抛 RuntimeException 的规则
